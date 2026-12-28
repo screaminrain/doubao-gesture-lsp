@@ -24,6 +24,7 @@
 ## 维护文档
 
 - 文字编辑面板维护与宿主适配说明：[`docs/TEXT_EDIT_MAINTENANCE.md`](docs/TEXT_EDIT_MAINTENANCE.md)
+- 滑移 / 滑选手势、复制剪切与上滑兼容维护说明：[`docs/SELECTION_GESTURE_MAINTENANCE.md`](docs/SELECTION_GESTURE_MAINTENANCE.md)
 - 各版本更新记录：`docs/CHANGELOG-*.md`
 
 ## 构建（Java 源码）
