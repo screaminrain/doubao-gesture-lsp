@@ -50,6 +50,9 @@ public final class Bridge {
     private static volatile Method mStopAndCommit;
     private static volatile Method mGetService;
     private static volatile Method mGetInputConnection;
+    private static volatile Field mImeInputViewField;
+    private static volatile Method mGetInternalEditorIc;
+    private static volatile Method mHasPreedit;
     private static volatile int kbdTypeCache = -2;
     private static volatile long kbdTypeAt;
     private static volatile boolean hasSwipeSymbols;
@@ -432,18 +435,50 @@ public final class Bridge {
         }
     }
 
+    private static volatile Method mImeConnectionWrapper;
+
     public static void commitText(String text) {
-        if (text == null || text.isEmpty()) return;
+        Object service = imeService();
+        if (service == null) return;
+        InputConnection ic = resolveInputConnection(service);
+        commitText(ic, text);
+    }
+
+    public static boolean commitText(InputConnection ic, String text) {
+        if (ic == null || text == null || text.isEmpty()) return false;
         try {
-            Object service = imeService();
-            if (service == null) return;
-            Method getIc = service.getClass().getMethod("getCurrentInputConnection");
-            Object ic = getIc.invoke(service);
-            if (ic == null) return;
-            Method commit = ic.getClass().getMethod("commitText", CharSequence.class, int.class);
-            commit.invoke(ic, text, 1);
+            return ic.commitText(text, 1);
         } catch (Throwable error) {
             logError("commitText", unwrap(error));
+            return false;
+        }
+    }
+
+    public static InputConnection resolveInputConnection(Object service) {
+        if (service == null) return null;
+        try {
+            Method wrapperMethod = mImeConnectionWrapper;
+            if (wrapperMethod == null || !wrapperMethod.getDeclaringClass().isInstance(service)) {
+                wrapperMethod = service.getClass().getMethod("M");
+                mImeConnectionWrapper = wrapperMethod;
+            }
+            Object wrapper = wrapperMethod.invoke(service);
+            if (wrapper instanceof InputConnection) return (InputConnection) wrapper;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method getIc = android.inputmethodservice.InputMethodService.class
+                    .getMethod("getCurrentInputConnection");
+            Object ic = getIc.invoke(service);
+            if (ic instanceof InputConnection) return (InputConnection) ic;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method getIc = service.getClass().getMethod("getCurrentInputConnection");
+            Object ic = getIc.invoke(service);
+            return ic instanceof InputConnection ? (InputConnection) ic : null;
+        } catch (Throwable error) {
+            return null;
         }
     }
 
@@ -469,6 +504,40 @@ public final class Bridge {
             int start = extracted.selectionStart;
             int end = extracted.selectionEnd;
             return start >= 0 && end >= 0 && start != end;
+        } catch (Throwable error) {
+            return false;
+        }
+    }
+
+    /**
+     * True only when pinyin is being shown inside the editor ("显示在输入框") AND
+     * there is an active composing preedit.  In that specific mode, delivering
+     * ACTION_DOWN to a swipe-action key lets the host's native DOWN handler
+     * rewrite the composing preedit and collapse its selection.  For ordinary
+     * text selections without composing preedit, real-time touch delivery is
+     * safe and keeps the host's own press/up-swipe animations intact.
+     */
+    public static boolean hasComposingPreeditInEditor() {
+        try {
+            ClassLoader loader = RuntimeBootstrap.targetLoader();
+            if (loader == null) return false;
+            if (mImeInputViewField == null) {
+                Class<?> imeClass = Class.forName("com.bytedance.android.doubaoime.ImeService", false, loader);
+                mImeInputViewField = imeClass.getField("P");
+            }
+            Object inputView = mImeInputViewField.get(null);
+            if (inputView == null) return false;
+            if (mGetInternalEditorIc == null) {
+                mGetInternalEditorIc = inputView.getClass().getMethod("getInternalEditorIC");
+            }
+            Object ic = mGetInternalEditorIc.invoke(inputView);
+            if (ic == null) return false;
+            if (mHasPreedit == null) {
+                Class<?> jniClass = Class.forName("com.bytedance.android.doubaoime.KeyboardJni", false, loader);
+                mHasPreedit = jniClass.getMethod("hasPreedit");
+            }
+            Object value = mHasPreedit.invoke(null);
+            return value instanceof Boolean && (Boolean) value;
         } catch (Throwable error) {
             return false;
         }

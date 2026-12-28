@@ -76,15 +76,7 @@ public class FunctionManager {
             return;
         }
         inputConnection.beginBatchEdit();
-        ExtractedText extractedText = inputConnection.getExtractedText(new ExtractedTextRequest(), 0);
-        String selectedText = null;
-        if (extractedText != null && extractedText.text != null) {
-            int start = Math.max(0, extractedText.selectionStart);
-            int end = Math.min(extractedText.text.length(), extractedText.selectionEnd);
-            if (end > start) {
-                selectedText = extractedText.text.subSequence(start, end).toString();
-            }
-        }
+        String selectedText = readSelectedText(inputConnection);
         if (selectedText != null && selectedText.length() != 0) {
             ClipboardManager clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard");
             if (clipboardManager != null) {
@@ -115,13 +107,12 @@ public class FunctionManager {
         currentInputConnection.beginBatchEdit();
         if (preferAppClipboard(service)) {
             ExtractedText extractedText = currentInputConnection.getExtractedText(new ExtractedTextRequest(), 0);
-            int i = extractedText == null ? -1 : extractedText.selectionStart;
-            int i2 = extractedText != null ? extractedText.selectionEnd : -1;
+            int[] range = normalizedSelectionRange(extractedText);
             currentInputConnection.performContextMenuAction(R.id.selectAll);
             currentInputConnection.performContextMenuAction(R.id.copy);
-            if (i >= 0 && i2 >= 0) {
+            if (range != null) {
                 KeyboardJni.getKeyboardJni().setAssociationEnabled(false);
-                currentInputConnection.setSelection(i, i2);
+                currentInputConnection.setSelection(range[0], range[1]);
                 KeyboardJni.getKeyboardJni().setAssociationEnabled(true);
             }
         } else {
@@ -131,8 +122,6 @@ public class FunctionManager {
     }
 
     public static void Cut() {
-        int iMax;
-        int iMin;
         ClipboardManager clipboardManager;
         ImeService service = KeyboardJni.getService();
         if (service == null) {
@@ -151,32 +140,18 @@ public class FunctionManager {
             return;
         }
         currentInputConnection.beginBatchEdit();
-        ExtractedText extractedText = currentInputConnection.getExtractedText(new ExtractedTextRequest(), 0);
-        String string = null;
-        if (extractedText == null || extractedText.text == null) {
-            iMax = -1;
-            iMin = -1;
-        } else {
-            iMax = Math.max(0, extractedText.selectionStart);
-            iMin = Math.min(extractedText.text.length(), extractedText.selectionEnd);
-            if (iMin > iMax) {
-                string = extractedText.text.subSequence(iMax, iMin).toString();
-            }
-        }
+        String string = readSelectedText(currentInputConnection);
         if (string != null && string.length() != 0) {
             ClipboardManager clipboardManager2 = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard");
             if (clipboardManager2 != null) {
                 clipboardManager2.setPrimaryClip(ClipData.newPlainText("translate", string));
             }
-            currentInputConnection.setSelection(iMax, iMin);
-            currentInputConnection.commitText("", 1);
+            deleteSelection(currentInputConnection);
         }
         currentInputConnection.endBatchEdit();
     }
 
     public static void CutAll() {
-        int iMax;
-        int iMin;
         ClipboardManager clipboardManager;
         ImeService service = KeyboardJni.getService();
         if (service == null) {
@@ -197,30 +172,122 @@ public class FunctionManager {
         currentInputConnection.beginBatchEdit();
         if (preferAppClipboard(service)) {
             currentInputConnection.performContextMenuAction(R.id.selectAll);
-            ExtractedText extractedText = currentInputConnection.getExtractedText(new ExtractedTextRequest(), 0);
-            String string = null;
-            if (extractedText == null || extractedText.text == null) {
-                iMax = -1;
-                iMin = -1;
-            } else {
-                iMax = Math.max(0, extractedText.selectionStart);
-                iMin = Math.min(extractedText.text.length(), extractedText.selectionEnd);
-                if (iMin > iMax) {
-                    string = extractedText.text.subSequence(iMax, iMin).toString();
-                }
-            }
+            String string = readSelectedText(currentInputConnection);
             if (string != null && string.length() != 0) {
                 ClipboardManager clipboardManager2 = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard");
                 if (clipboardManager2 != null) {
                     clipboardManager2.setPrimaryClip(ClipData.newPlainText("translate", string));
                 }
-                currentInputConnection.setSelection(iMax, iMin);
-                currentInputConnection.commitText("", 1);
+                deleteSelection(currentInputConnection);
             }
         } else {
             cutAllViaRead(service, currentInputConnection);
         }
         currentInputConnection.endBatchEdit();
+    }
+
+    public static int[] normalizedSelectionRange(ExtractedText et) {
+        if (et == null || et.text == null) {
+            return null;
+        }
+        int selStart = et.selectionStart;
+        int selEnd = et.selectionEnd;
+        if (selStart < 0 || selEnd < 0) {
+            return null;
+        }
+        int len = et.text.length();
+        int startOffset = Math.max(0, et.startOffset);
+        int min;
+        int max;
+        if (startOffset > 0 && (selStart > len || selEnd > len)
+                && selStart - startOffset >= 0 && selEnd - startOffset >= 0
+                && selStart - startOffset <= len && selEnd - startOffset <= len) {
+            min = Math.min(selStart, selEnd) - startOffset;
+            max = Math.max(selStart, selEnd) - startOffset;
+        } else {
+            min = Math.min(selStart, selEnd);
+            max = Math.max(selStart, selEnd);
+        }
+        min = Math.max(0, Math.min(len, min));
+        max = Math.max(0, Math.min(len, max));
+        if (max < min) {
+            return null;
+        }
+        return new int[]{startOffset + min, startOffset + max};
+    }
+
+    public static String selectedTextFromExtracted(ExtractedText et) {
+        try {
+            int[] range = normalizedSelectionRange(et);
+            if (range == null || range[0] >= range[1] || et == null || et.text == null) {
+                return null;
+            }
+            int startOffset = Math.max(0, et.startOffset);
+            int start = range[0] - startOffset;
+            int end = range[1] - startOffset;
+            int len = et.text.length();
+            if (start < 0 || end > len || start >= end) {
+                return null;
+            }
+            CharSequence sub = et.text.subSequence(start, end);
+            return sub != null ? sub.toString() : null;
+        } catch (Throwable th) {
+            return null;
+        }
+    }
+
+    public static String readSelectedText(InputConnection ic) {
+        if (ic == null) {
+            return null;
+        }
+        try {
+            CharSequence selected = ic.getSelectedText(0);
+            if (selected != null && selected.length() > 0) {
+                return selected.toString();
+            }
+        } catch (Throwable th) {
+        }
+        try {
+            ExtractedText extractedText = ic.getExtractedText(new ExtractedTextRequest(), 0);
+            return selectedTextFromExtracted(extractedText);
+        } catch (Throwable th2) {
+            return null;
+        }
+    }
+
+    public static boolean deleteSelection(InputConnection ic) {
+        if (ic == null) {
+            return false;
+        }
+        boolean hasSelectedText = false;
+        try {
+            CharSequence selected = ic.getSelectedText(0);
+            hasSelectedText = selected != null && selected.length() > 0;
+        } catch (Throwable th) {
+        }
+        int[] range = null;
+        try {
+            range = normalizedSelectionRange(ic.getExtractedText(new ExtractedTextRequest(), 0));
+        } catch (Throwable th) {
+        }
+        try {
+            if (range != null && range[0] < range[1]) {
+                int min = range[0];
+                int max = range[1];
+                if (!ic.setSelection(min, max) && !hasSelectedText) {
+                    return false;
+                }
+                if (ic.commitText("", 1)) {
+                    return true;
+                }
+                return ic.deleteSurroundingText(max - min, 0);
+            }
+            if (hasSelectedText) {
+                return ic.commitText("", 1);
+            }
+        } catch (Throwable th2) {
+        }
+        return false;
     }
 
     public static void IMEPicker() {

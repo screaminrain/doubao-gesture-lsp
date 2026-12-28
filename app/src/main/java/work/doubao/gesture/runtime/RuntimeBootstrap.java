@@ -18,6 +18,7 @@ import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.widget.TextView;
@@ -80,6 +81,7 @@ public final class RuntimeBootstrap {
     private static Method mToolbarRebuild;
     private static Method mOnTouchEvent;
     private static Method mInvokeOriginalMethod;
+    private static Method mReplayHostPinyinTouch;
     private static Field mThemeKeyRectsField;
     private static Map<String, Rect> mThemeKeyRects;
     private static Field mPaintField;
@@ -522,6 +524,15 @@ public final class RuntimeBootstrap {
             mInvokeOriginalMethod = null;
             Bridge.logError("invokeOriginalMethod unavailable", unwrap(error));
         }
+        try {
+            // Public host replay entry: skips the 240ms deferred-tap queue
+            // (which drops swipe gestures and >240ms taps) and calls native touch.
+            mReplayHostPinyinTouch = keyboardViewClass.getMethod(
+                    "replayHostPinyinTouch", MotionEvent.class, int.class);
+        } catch (Throwable error) {
+            mReplayHostPinyinTouch = null;
+            Bridge.logError("replayHostPinyinTouch unavailable", unwrap(error));
+        }
         XposedBridge.hookMethod(onTouch, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
@@ -594,6 +605,20 @@ public final class RuntimeBootstrap {
                 param.setResult(Boolean.TRUE);
                 return;
             }
+            if (state.held && !state.multiTouch) {
+                float moveDx = x - state.startX;
+                float moveDy = y - state.startY;
+                float slop = touchSlop(view);
+                if (!isTapGesture(moveDx, moveDy, slop)) {
+                    state.movedBeyondSlop = true;
+                    float distSq = moveDx * moveDx + moveDy * moveDy;
+                    if (distSq >= state.furthestDistSq) {
+                        state.furthestDistSq = distSq;
+                        state.furthestX = x;
+                        state.furthestY = y;
+                    }
+                }
+            }
             if (state.multiTouch || state.code == 0) {
                 if (state.held) param.setResult(Boolean.TRUE);
                 return;
@@ -607,11 +632,10 @@ public final class RuntimeBootstrap {
             float absDx = Math.abs(dx);
             float absDy = Math.abs(dy);
             String downAction = actionStringForKey(state.code);
-            if ("movecursor".equals(downAction) || "moveselect".equals(downAction)) {
-                float moveThreshold = Math.max(1f, configFloat(
-                        absDy >= absDx ? "move_threshold_ud" : "move_threshold_lr",
-                        absDy >= absDx ? 25f : 15f)) * view.getResources().getDisplayMetrics().density;
-                if (absDx >= moveThreshold || absDy >= moveThreshold) {
+            if (shouldStartMoveDrag(dx, dy, state.upwardLocked,
+                    moveThresholdLr(view), touchSlop(view))
+                    && ("movecursor".equals(downAction) || "moveselect".equals(downAction))) {
+                {
                     state.consumed = true;
                     boolean select = "moveselect".equals(downAction);
                     state.direction = select
@@ -621,7 +645,11 @@ public final class RuntimeBootstrap {
                     state.moveLastY = state.startY;
                     stepMoveOverlay(state, x, y, view.getResources().getDisplayMetrics().density);
                     Bridge.setCurrentKeycode(state.code);
-                    replaceWithCancel(param, event);
+                    if (state.held) {
+                        param.setResult(Boolean.TRUE);
+                    } else {
+                        replaceWithCancel(param, event);
+                    }
                     return;
                 }
             }
@@ -655,6 +683,12 @@ public final class RuntimeBootstrap {
                     return;
                 }
             }
+            // Once a finger moves upward beyond touch slop, lock out direct
+            // move-select dragging so later horizontal drift cannot turn an
+            // upward swipe into cursor movement / selection extension.
+            if (dy < 0 && -dy > touchSlop(view)) {
+                state.upwardLocked = true;
+            }
             if (state.held) param.setResult(Boolean.TRUE);
             return;
         }
@@ -670,7 +704,12 @@ public final class RuntimeBootstrap {
                     Bridge.setCurrentKeycode(code);
                     invokeHandleSwipe(1, touchX, touchY);
                 } else if (direction == TouchState.DIRECTION_UP_SYMBOL) {
-                    Bridge.stopInputAndCommitPinyin();
+                    // commitText(symbol, 1) natively replaces a selected range.
+                    // Clearing native preedit while text is selected can collapse
+                    // or rewrite the selection before the symbol is committed.
+                    if (shouldStopInputBeforeSymbolCommit(Bridge.hasTextSelection())) {
+                        Bridge.stopInputAndCommitPinyin();
+                    }
                     Bridge.commitText(symbol);
                     Bridge.resetCurrentKeycode();
                 }
@@ -681,13 +720,29 @@ public final class RuntimeBootstrap {
             boolean wasHeld = state.held;
             boolean wasMultiTouch = state.multiTouch;
             MotionEvent heldDown = state.heldDown;
+            boolean heldMoved = state.movedBeyondSlop
+                    || !isTapGesture(x - state.startX, y - state.startY, touchSlop(view));
+            float heldFurthestX = state.movedBeyondSlop ? state.furthestX : state.startX;
+            float heldFurthestY = state.movedBeyondSlop ? state.furthestY : state.startY;
+            float heldStartX = state.startX;
+            float heldStartY = state.startY;
             removeMoveOverlay(state);
             state.heldDown = null;
+            state.held = false;
+            state.movedBeyondSlop = false;
+            state.furthestDistSq = 0f;
             state.reset();
             if (wasHeld && heldDown != null) {
-                // Not a swipe: give the host the tap it never saw.  A multi-touch
-                // gesture is dropped instead of being replayed as a single tap.
-                if (!wasMultiTouch) replayHeldTap(view, heldDown, event);
+                // Give the host the gesture it never saw: a tap stays a tap on the
+                // original key, while a swipe (e.g. native up-swipe digit) replays
+                // DOWN + MOVE + UP with the real trajectory so the host's native
+                // engine recognizes the swipe instead of committing a tap letter.
+                // A multi-touch gesture is dropped instead of a single-finger replay.
+                if (!wasMultiTouch) {
+                    replayHeldGesture(view, heldDown, event, heldStartX, heldStartY,
+                            heldMoved ? heldFurthestX : x, heldMoved ? heldFurthestY : y,
+                            heldMoved);
+                }
                 heldDown.recycle();
                 param.setResult(Boolean.TRUE);
                 return;
@@ -715,16 +770,24 @@ public final class RuntimeBootstrap {
 
     private static boolean shouldHoldForSelection(TouchState state) {
         if (state.code == 0 || KeyMap.isNumberBoard(state.kbdType)) return false;
-        if ("movecursor".equals(actionStringForKey(state.code))
-                || "moveselect".equals(actionStringForKey(state.code))) return false;
-        if (mInvokeOriginalMethod == null || mOnTouchEvent == null) return false;
+        if (mOnTouchEvent == null) return false;
+        if (mReplayHostPinyinTouch == null && mInvokeOriginalMethod == null) return false;
         if (!hasSwipeDownAction(state.code)) return false;
         try {
-            return Bridge.hasTextSelection();
+            // Only "显示在输入框" with an active pinyin preedit can have its
+            // selection rewritten by the host's ACTION_DOWN.  Ordinary text
+            // selections get real-time DOWN/MOVE/UP so press bubbles and the
+            // native up-swipe animation keep working.
+            return shouldHoldDownForEditorState(
+                    Bridge.hasTextSelection(), Bridge.hasComposingPreeditInEditor());
         } catch (Throwable error) {
             Bridge.logError("hasTextSelection", error);
             return false;
         }
+    }
+
+    static boolean shouldHoldDownForEditorState(boolean hasSelection, boolean hasPreeditInEditor) {
+        return hasSelection && hasPreeditInEditor;
     }
 
     private static int hostKeyAt(int x, int y) {
@@ -821,20 +884,115 @@ public final class RuntimeBootstrap {
         return config(key);
     }
 
-    private static void replayHeldTap(View view, MotionEvent down, MotionEvent up) {
-        if (mInvokeOriginalMethod == null || mOnTouchEvent == null) return;
-        MotionEvent downCopy = null;
-        MotionEvent upCopy = null;
+    private static void replayHeldGesture(View view, MotionEvent down, MotionEvent up,
+                                          float startX, float startY,
+                                          float endX, float endY, boolean moved) {
+        if (mOnTouchEvent == null) return;
+        List<MotionEvent> events = buildHeldReplayEvents(
+                SystemClock.uptimeMillis(), startX, startY,
+                endX, endY, down.getDeviceId(), moved);
+        dispatchReplayEvents(view, events);
+    }
+
+    static List<MotionEvent> buildHeldReplayEvents(long now, float startX, float startY,
+                                                   float endX, float endY, int deviceId,
+                                                   boolean moved) {
+        float midX = (startX + endX) * 0.5f;
+        float midY = (startY + endY) * 0.5f;
+        return buildHeldReplayEvents(now, startX, startY, endX, endY, deviceId, midX, midY, moved);
+    }
+
+    static final long HELD_REPLAY_DURATION_MS = 120L;
+    private static final int HELD_REPLAY_STEPS = 5;
+
+    /**
+     * Synthesizes a fresh DOWN/(MOVE)/UP stream with current timestamps whose
+     * total span stays well inside the host's 240ms tap window.  Original cached
+     * downTime/eventTime must never be reused because slow decisions would exceed
+     * the window and get dropped by the host's deferred-touch queue.
+     */
+    static List<MotionEvent> buildHeldReplayEvents(long now, float startX, float startY,
+                                                   float endX, float endY, int deviceId,
+                                                   float midX, float midY, boolean moved) {
+        long downTime = now - HELD_REPLAY_DURATION_MS;
+        List<MotionEvent> events = new ArrayList<>(moved ? HELD_REPLAY_STEPS + 1 : 2);
+        events.add(newReplayEvent(downTime, downTime, MotionEvent.ACTION_DOWN, startX, startY, deviceId));
+        if (moved) {
+            for (int i = 1; i <= HELD_REPLAY_STEPS; i++) {
+                float t = i / (float) (HELD_REPLAY_STEPS + 1);
+                float mx = startX + (endX - startX) * t;
+                float my = startY + (endY - startY) * t;
+                long eventTime = downTime + (long) (HELD_REPLAY_DURATION_MS * t);
+                events.add(newReplayEvent(downTime, eventTime, MotionEvent.ACTION_MOVE, mx, my, deviceId));
+            }
+        }
+        events.add(newReplayEvent(downTime, now, MotionEvent.ACTION_UP, endX, endY, deviceId));
+        return events;
+    }
+
+    private static MotionEvent newReplayEvent(long downTime, long eventTime, int action,
+                                              float x, float y, int deviceId) {
+        return MotionEvent.obtain(downTime, eventTime, action, x, y,
+                1f, 1f, 0, 1f, 1f, deviceId, 0);
+    }
+
+    static boolean isTapGesture(float dx, float dy, float slop) {
+        float limit = Math.max(0f, slop);
+        return Math.abs(dx) <= limit && Math.abs(dy) <= limit;
+    }
+
+    /**
+     * Direct drag-to-move / drag-to-select only starts for a predominantly
+     * horizontal drag that is not an upward swipe.  Upward swipes (even with
+     * slight horizontal drift) and downward swipes never enter this branch.
+     */
+    static boolean shouldStartMoveDrag(float dx, float dy, boolean upwardLocked,
+                                       float moveThresholdLrPx, float touchSlopPx) {
+        float absDx = Math.abs(dx);
+        float absDy = Math.abs(dy);
+        if (upwardLocked || dy < 0f) return false;
+        return absDx >= absDy && absDx >= Math.max(1f, moveThresholdLrPx);
+    }
+
+    private static float moveThresholdLr(View view) {
+        return Math.max(1f, configFloat("move_threshold_lr", 15f)) * density(view);
+    }
+
+    private static float density(View view) {
+        return view.getResources().getDisplayMetrics().density;
+    }
+
+    static boolean shouldStopInputBeforeSymbolCommit(boolean hasSelection) {
+        return !hasSelection;
+    }
+
+    private static float touchSlop(View view) {
         try {
-            downCopy = MotionEvent.obtain(down);
-            upCopy = MotionEvent.obtain(up);
-            mInvokeOriginalMethod.invoke(null, mOnTouchEvent, view, new Object[]{downCopy});
-            mInvokeOriginalMethod.invoke(null, mOnTouchEvent, view, new Object[]{upCopy});
+            return ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
+        } catch (Throwable ignored) {
+            return 16f;
+        }
+    }
+
+    private static void dispatchReplayEvents(View view, List<MotionEvent> events) {
+        if (events == null || events.isEmpty()) return;
+        try {
+            for (MotionEvent event : events) {
+                if (mReplayHostPinyinTouch != null) {
+                    mReplayHostPinyinTouch.invoke(view, event, 0);
+                } else if (mInvokeOriginalMethod != null && mOnTouchEvent != null) {
+                    mInvokeOriginalMethod.invoke(null, mOnTouchEvent, view, new Object[]{event});
+                }
+            }
         } catch (Throwable error) {
-            Bridge.logError("replay held tap", unwrap(error));
+            Bridge.logError("replay held gesture", unwrap(error));
         } finally {
-            if (downCopy != null) downCopy.recycle();
-            if (upCopy != null) upCopy.recycle();
+            for (MotionEvent event : events) {
+                try {
+                    event.recycle();
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
@@ -906,6 +1064,11 @@ public final class RuntimeBootstrap {
         boolean multiTouch;
         boolean consumed;
         boolean held;
+        boolean movedBeyondSlop;
+        boolean upwardLocked;
+        float furthestDistSq;
+        float furthestX;
+        float furthestY;
         MotionEvent heldDown;
 
         void reset() {
@@ -920,6 +1083,11 @@ public final class RuntimeBootstrap {
             multiTouch = false;
             consumed = false;
             held = false;
+            movedBeyondSlop = false;
+            upwardLocked = false;
+            furthestDistSq = 0f;
+            furthestX = 0f;
+            furthestY = 0f;
             if (heldDown != null) {
                 try {
                     heldDown.recycle();
