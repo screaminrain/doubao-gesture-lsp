@@ -78,47 +78,47 @@ public final class Resolved {
     public static final String MORE_CANDIDATE_VIEW_INIT = "com.bytedance.common_biz.more_candidate.MoreCandidateView#<init>";
     public static final String PINYIN9_SPLIT_VIEW_INIT = "com.bytedance.common_biz.more_candidate.Pinyin9SplitCandidateView#<init>";
     public static final String POPUP_CUSTOM_TOOLBAR_INIT = "com.bytedance.android.input.popup.f#<init>";
-    public static final int RES_BG_CANDIDATE_ITEM_HIGHLIGHTED = 2131230952;
-    public static final int RES_BG_CANDIDATE_ITEM_PRESSED = 2131230954;
-    public static final int RES_BG_MORE_CANDIDATE_SEGMENT_SELECTED = 2131231033;
-    public static final int RES_BG_PINYIN9_SPLIT_SYLLABLE = 2131231044;
-    public static final int RES_BG_SEG_BAR_ITEM_SELECTED = 2131231059;
-    public static final int RES_BG_TOOLBAR_BTN = 2131231104;
-    public static final int RES_CCPC_ADD = 2131362163;
-    public static final int RES_CCPC_CLOSE = 2131362183;
-    public static final int RES_CCPC_DEL = 2131362191;
-    public static final int RES_CCPC_SELECT = 2131362217;
-    public static final int RES_CCPC_SELECTION_BAR = 2131362382;
-    public static final int RES_CCPC_SELECTION_BAR_PHRASE = 2131363360;
-    public static final int RES_CCPC_SELECT_PHRASE = 2131362218;
-    public static final int RES_CCPC_SEL_ALL = 2131362374;
-    public static final int RES_CCPC_SEL_ALL_PHRASE = 2131363350;
-    public static final int RES_CCPC_SEL_DONE = 2131362379;
-    public static final int RES_CCPC_SEL_DONE_PHRASE = 2131363356;
-    public static final int RES_CCPC_TOOLBAR = 2131362341;
-    public static final int RES_EMOJI_BTN_BACKSPACE = 2131362175;
-    public static final int RES_EMOJI_BTN_BACKSPACE_BG = 2131231204;
-    public static final int RES_EMOJI_BTN_CLOSE = 2131362179;
-    public static final int RES_EMOJI_BTN_HISTORY = 2131362199;
-    public static final int RES_EMOJI_BTN_LIGHT_BG = 2131231205;
-    public static final int RES_EMOJI_BTN_SEND = 2131362219;
-    public static final int RES_EMOJI_KAOMOJI_TAB = 2131362949;
-    public static final int RES_EMOJI_TAB = 2131362604;
-    public static final int RES_IME_KEY_GRAY_CLICKABLE_BG = 2131100375;
-    public static final int RES_IME_TOOL_BAR_ICON = 2131100415;
-    public static final int RES_KEYBOARD_TEXT = 2131362996;
-    public static final int RES_KEYBOARD_WHOLE = 2131363001;
-    public static final int RES_KEYBOARD_WHOLE_LLM = 2131363004;
-    public static final int RES_LOOKUP_BTN_KEY_LAYOUT = 2131363084;
-    public static final int RES_LOOKUP_TOOL_BAR_PLACEHOLDER = 2131363094;
-    public static final int RES_LOOKUP_WRITE_FILLER = 2131363095;
-    public static final int RES_MORE_CANDIDATE_DELETE = 2131363176;
-    public static final int RES_MORE_CANDIDATE_TAB_CONTAINER = 2131363181;
-    public static final int RES_NATIVE_CANDIDATE_BAR = 2131363212;
-    public static final int RES_NAVIGATION_BAR_NORMAL = 2131100951;
-    public static final int RES_SPEECH_LONG_PRESS_BG = 2131232009;
-    public static final int RES_TOOLBOX_CONTENT_CONTAINER = 2131363843;
-    public static final int RES_TOOLBOX_HEADER_CONTAINER = 2131363847;
+    public static int RES_BG_CANDIDATE_ITEM_HIGHLIGHTED = 2131230952;
+    public static int RES_BG_CANDIDATE_ITEM_PRESSED = 2131230954;
+    public static int RES_BG_MORE_CANDIDATE_SEGMENT_SELECTED = 2131231033;
+    public static int RES_BG_PINYIN9_SPLIT_SYLLABLE = 2131231044;
+    public static int RES_BG_SEG_BAR_ITEM_SELECTED = 2131231059;
+    public static int RES_BG_TOOLBAR_BTN = 2131231104;
+    public static int RES_CCPC_ADD = 2131362163;
+    public static int RES_CCPC_CLOSE = 2131362183;
+    public static int RES_CCPC_DEL = 2131362191;
+    public static int RES_CCPC_SELECT = 2131362217;
+    public static int RES_CCPC_SELECTION_BAR = 2131362382;
+    public static int RES_CCPC_SELECTION_BAR_PHRASE = 2131363360;
+    public static int RES_CCPC_SELECT_PHRASE = 2131362218;
+    public static int RES_CCPC_SEL_ALL = 2131362374;
+    public static int RES_CCPC_SEL_ALL_PHRASE = 2131363350;
+    public static int RES_CCPC_SEL_DONE = 2131362379;
+    public static int RES_CCPC_SEL_DONE_PHRASE = 2131363356;
+    public static int RES_CCPC_TOOLBAR = 2131362341;
+    public static int RES_EMOJI_BTN_BACKSPACE = 2131362175;
+    public static int RES_EMOJI_BTN_BACKSPACE_BG = 2131231204;
+    public static int RES_EMOJI_BTN_CLOSE = 2131362179;
+    public static int RES_EMOJI_BTN_HISTORY = 2131362199;
+    public static int RES_EMOJI_BTN_LIGHT_BG = 2131231205;
+    public static int RES_EMOJI_BTN_SEND = 2131362219;
+    public static int RES_EMOJI_KAOMOJI_TAB = 2131362949;
+    public static int RES_EMOJI_TAB = 2131362604;
+    public static int RES_IME_KEY_GRAY_CLICKABLE_BG = 2131100375;
+    public static int RES_IME_TOOL_BAR_ICON = 2131100415;
+    public static int RES_KEYBOARD_TEXT = 2131362996;
+    public static int RES_KEYBOARD_WHOLE = 2131363001;
+    public static int RES_KEYBOARD_WHOLE_LLM = 2131363004;
+    public static int RES_LOOKUP_BTN_KEY_LAYOUT = 2131363084;
+    public static int RES_LOOKUP_TOOL_BAR_PLACEHOLDER = 2131363094;
+    public static int RES_LOOKUP_WRITE_FILLER = 2131363095;
+    public static int RES_MORE_CANDIDATE_DELETE = 2131363176;
+    public static int RES_MORE_CANDIDATE_TAB_CONTAINER = 2131363181;
+    public static int RES_NATIVE_CANDIDATE_BAR = 2131363212;
+    public static int RES_NAVIGATION_BAR_NORMAL = 2131100951;
+    public static int RES_SPEECH_LONG_PRESS_BG = 2131232009;
+    public static int RES_TOOLBOX_CONTENT_CONTAINER = 2131363843;
+    public static int RES_TOOLBOX_HEADER_CONTAINER = 2131363847;
     public static final String SEGBAR_SELECTED_VIEW_FIELD = "com.bytedance.android.input.keyboard.component.SegmentedBar#e";
     public static final String SO_DISABLED_FALLBACK = "com.bytedance.android.input.smart_organize.j3$a#<init>";
     public static final String SO_ENABLED_SWITCH = "com.bytedance.android.input.smart_organize.z0#d";
@@ -205,6 +205,55 @@ public final class Resolved {
     public static final Class<?>[] CLIP_FIX_SKIP_URL_REGEX_PARAMS = {String.class, Boolean.TYPE};
     public static final Class<?>[] TCB_BLUR_SHOW_PARAMS = {LSHook.cls("ha.a")};
     public static final Class<?>[] IVR_SUPER_ASSOCIATION_SHOW_PARAMS = {LSHook.cls("com.bytedance.common_biz.tool_bar.view.config.SuperAssociationSource")};
+
+    /** Re-resolve host resource IDs by name for the installed Doubao IME version. */
+    public static void remapResources(android.content.Context context) {
+        if (context == null) return;
+        android.content.res.Resources res = context.getResources();
+        String pkg = context.getPackageName();
+        if (!"com.bytedance.android.doubaoime".equals(pkg)) pkg = "com.bytedance.android.doubaoime";
+        { int id = res.getIdentifier("bg_candidate_item_highlighted", "drawable", pkg); if (id != 0) RES_BG_CANDIDATE_ITEM_HIGHLIGHTED = id; }
+        { int id = res.getIdentifier("bg_candidate_item_pressed", "drawable", pkg); if (id != 0) RES_BG_CANDIDATE_ITEM_PRESSED = id; }
+        { int id = res.getIdentifier("bg_more_candidate_segment_selected", "drawable", pkg); if (id != 0) RES_BG_MORE_CANDIDATE_SEGMENT_SELECTED = id; }
+        { int id = res.getIdentifier("bg_pinyin9_split_candidate_syllable", "drawable", pkg); if (id != 0) RES_BG_PINYIN9_SPLIT_SYLLABLE = id; }
+        { int id = res.getIdentifier("bg_segmented_bar_item_selected", "drawable", pkg); if (id != 0) RES_BG_SEG_BAR_ITEM_SELECTED = id; }
+        { int id = res.getIdentifier("bg_toolbar_btn", "drawable", pkg); if (id != 0) RES_BG_TOOLBAR_BTN = id; }
+        { int id = res.getIdentifier("btn_add_common_phrase", "id", pkg); if (id != 0) RES_CCPC_ADD = id; }
+        { int id = res.getIdentifier("btn_close_clipboard_common_phrase", "id", pkg); if (id != 0) RES_CCPC_CLOSE = id; }
+        { int id = res.getIdentifier("btn_delete_clipboard", "id", pkg); if (id != 0) RES_CCPC_DEL = id; }
+        { int id = res.getIdentifier("btn_select_clipboard", "id", pkg); if (id != 0) RES_CCPC_SELECT = id; }
+        { int id = res.getIdentifier("clipboard_selection_toolbar", "id", pkg); if (id != 0) RES_CCPC_SELECTION_BAR = id; }
+        { int id = res.getIdentifier("phrase_selection_toolbar", "id", pkg); if (id != 0) RES_CCPC_SELECTION_BAR_PHRASE = id; }
+        { int id = res.getIdentifier("btn_select_common_phrase", "id", pkg); if (id != 0) RES_CCPC_SELECT_PHRASE = id; }
+        { int id = res.getIdentifier("clipboard_selection_all", "id", pkg); if (id != 0) RES_CCPC_SEL_ALL = id; }
+        { int id = res.getIdentifier("phrase_selection_all", "id", pkg); if (id != 0) RES_CCPC_SEL_ALL_PHRASE = id; }
+        { int id = res.getIdentifier("clipboard_selection_done", "id", pkg); if (id != 0) RES_CCPC_SEL_DONE = id; }
+        { int id = res.getIdentifier("phrase_selection_done", "id", pkg); if (id != 0) RES_CCPC_SEL_DONE_PHRASE = id; }
+        { int id = res.getIdentifier("clipboard_common_phrase_toolbar", "id", pkg); if (id != 0) RES_CCPC_TOOLBAR = id; }
+        { int id = res.getIdentifier("btn_backspace", "id", pkg); if (id != 0) RES_EMOJI_BTN_BACKSPACE = id; }
+        { int id = res.getIdentifier("emoji_btn_backspace", "drawable", pkg); if (id != 0) RES_EMOJI_BTN_BACKSPACE_BG = id; }
+        { int id = res.getIdentifier("btn_close", "id", pkg); if (id != 0) RES_EMOJI_BTN_CLOSE = id; }
+        { int id = res.getIdentifier("btn_history", "id", pkg); if (id != 0) RES_EMOJI_BTN_HISTORY = id; }
+        { int id = res.getIdentifier("emoji_btn_light_bg", "drawable", pkg); if (id != 0) RES_EMOJI_BTN_LIGHT_BG = id; }
+        { int id = res.getIdentifier("btn_send", "id", pkg); if (id != 0) RES_EMOJI_BTN_SEND = id; }
+        { int id = res.getIdentifier("kaomoji_tab", "id", pkg); if (id != 0) RES_EMOJI_KAOMOJI_TAB = id; }
+        { int id = res.getIdentifier("emoji_tab", "id", pkg); if (id != 0) RES_EMOJI_TAB = id; }
+        { int id = res.getIdentifier("ime_key_gray_clickable_bg_color", "color", pkg); if (id != 0) RES_IME_KEY_GRAY_CLICKABLE_BG = id; }
+        { int id = res.getIdentifier("ime_tool_bar_icon", "color", pkg); if (id != 0) RES_IME_TOOL_BAR_ICON = id; }
+        { int id = res.getIdentifier("keyboard_text", "id", pkg); if (id != 0) RES_KEYBOARD_TEXT = id; }
+        { int id = res.getIdentifier("keyboard_whole", "id", pkg); if (id != 0) RES_KEYBOARD_WHOLE = id; }
+        { int id = res.getIdentifier("keyboard_whole_llm", "id", pkg); if (id != 0) RES_KEYBOARD_WHOLE_LLM = id; }
+        { int id = res.getIdentifier("lookup_btn_key_layout", "id", pkg); if (id != 0) RES_LOOKUP_BTN_KEY_LAYOUT = id; }
+        { int id = res.getIdentifier("lookup_tool_bar_placeholder", "id", pkg); if (id != 0) RES_LOOKUP_TOOL_BAR_PLACEHOLDER = id; }
+        { int id = res.getIdentifier("lookup_write_filler", "id", pkg); if (id != 0) RES_LOOKUP_WRITE_FILLER = id; }
+        { int id = res.getIdentifier("more_candidate_delete", "id", pkg); if (id != 0) RES_MORE_CANDIDATE_DELETE = id; }
+        { int id = res.getIdentifier("more_candidate_tab_container", "id", pkg); if (id != 0) RES_MORE_CANDIDATE_TAB_CONTAINER = id; }
+        { int id = res.getIdentifier("native_candidate_bar", "id", pkg); if (id != 0) RES_NATIVE_CANDIDATE_BAR = id; }
+        { int id = res.getIdentifier("navigation_bar_normal", "color", pkg); if (id != 0) RES_NAVIGATION_BAR_NORMAL = id; }
+        { int id = res.getIdentifier("speech_long_press_bg", "drawable", pkg); if (id != 0) RES_SPEECH_LONG_PRESS_BG = id; }
+        { int id = res.getIdentifier("toolbox_content_container", "id", pkg); if (id != 0) RES_TOOLBOX_CONTENT_CONTAINER = id; }
+        { int id = res.getIdentifier("toolbox_header_container", "id", pkg); if (id != 0) RES_TOOLBOX_HEADER_CONTAINER = id; }
+    }
 
     private Resolved() {
     }

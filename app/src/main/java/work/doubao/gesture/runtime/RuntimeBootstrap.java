@@ -263,6 +263,12 @@ public final class RuntimeBootstrap {
     }
 
     private static void resolveRuntime() throws Exception {
+        try {
+            Class.forName("swipe.Resolved", true, swipeLoader)
+                    .getMethod("remapResources", Context.class).invoke(null, appContext);
+        } catch (Throwable e) {
+            Bridge.logError("remap host resource ids", e);
+        }
         swipeManagerClass = Class.forName("swipe.SwipeManager", true, swipeLoader);
         lshookClass = Class.forName("swipe.LSHook", true, swipeLoader);
         themeManagerClass = Class.forName("swipe.ThemeManager", true, swipeLoader);
@@ -999,9 +1005,13 @@ public final class RuntimeBootstrap {
                 .getField("NATIVE_TOOLBAR_BUTTON").get(null);
         Class<?> idleClass = Class.forName(
                 "com.bytedance.common_biz.tool_bar.view.views.CandidateIdleView", true, targetLoader);
-        final Field idleModeField = idleClass.getDeclaredField("k");
-        idleModeField.setAccessible(true);
-        Method l0 = idleClass.getDeclaredMethod("l0", String.class);
+        // 1.5.11: k:I, l0(String), W(String,Z), t(...,fm.b,...), p0(...)
+        // 1.5.13: l:I, q0(String), Z(String,Z), v(...,jm.c,...), u0(...)
+        final Field idleModeField = HostAnchors.declaredFieldAny(idleClass, int.class, "l", "k");
+        Method l0 = HostAnchors.declaredMethodAny(idleClass, new Class<?>[]{String.class}, "q0", "l0");
+        if (idleModeField == null || l0 == null) {
+            throw new NoSuchMethodException("CandidateIdleView mode/refresh anchor not found");
+        }
         XposedBridge.hookMethod(l0, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
@@ -1011,7 +1021,8 @@ public final class RuntimeBootstrap {
 
         // 复用原生“说完即发”槽位：点击时打开文字编辑，其余原生按钮保持原行为。
         try {
-            Method w = idleClass.getDeclaredMethod("W", String.class, boolean.class);
+            Method w = HostAnchors.declaredMethodAny(idleClass,
+                    new Class<?>[]{String.class, boolean.class}, "Z", "W");
             XposedBridge.hookMethod(w, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
@@ -1093,11 +1104,11 @@ public final class RuntimeBootstrap {
 
         // 把原生槽位的图标替换成 <I>，但保留原生 ImageView、长按和拖拽包装。
         try {
-            Class<?> buttonModelClass = Class.forName("fm.b", true, targetLoader);
+            Class<?> buttonModelClass = HostAnchors.loadFirst(targetLoader, "jm.c", "fm.b");
             final Field buttonNameField = buttonModelClass.getDeclaredField("a");
             buttonNameField.setAccessible(true);
-            Method t = idleClass.getDeclaredMethod("t", android.widget.ImageView.class,
-                    buttonModelClass, boolean.class, boolean.class, boolean.class);
+            Method t = HostAnchors.declaredMethodAny(idleClass, new Class<?>[]{android.widget.ImageView.class,
+                    buttonModelClass, boolean.class, boolean.class, boolean.class}, "v", "t");
             XposedBridge.hookMethod(t, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
@@ -1119,7 +1130,7 @@ public final class RuntimeBootstrap {
 
         // 原生配置解析后强制保留文字编辑槽位；首次仍排在最前，用户拖拽后由原生顺序接管。
         try {
-            Class<?> configParser = Class.forName("fm.d$a", true, targetLoader);
+            Class<?> configParser = HostAnchors.loadFirst(targetLoader, "jm.e$a", "fm.d$a");
             Method defaultConfig = configParser.getDeclaredMethod("a");
             XposedBridge.hookMethod(defaultConfig, new XC_MethodHook() {
                 @Override
@@ -1189,7 +1200,7 @@ public final class RuntimeBootstrap {
 
         // 原生拖拽、减号移除、宫格加回都会经过这里，只记录我们槽位的状态。
         try {
-            Class<?> toolbarListener = Class.forName("y7.q", true, targetLoader);
+            Class<?> toolbarListener = HostAnchors.loadFirst(targetLoader, "z7.n", "y7.q");
             Method reorder = toolbarListener.getDeclaredMethod("a", List.class);
             XposedBridge.hookMethod(reorder, new XC_MethodHook() {
                 @Override
@@ -1215,7 +1226,7 @@ public final class RuntimeBootstrap {
             Bridge.log("text edit toolbar listener hook skipped: " + error);
         }
         try {
-            Class<?> toolbarManager = Class.forName("y7.u", true, targetLoader);
+            Class<?> toolbarManager = HostAnchors.loadFirst(targetLoader, "z7.s", "y7.u");
             Method toggle = toolbarManager.getDeclaredMethod("f", String.class, boolean.class);
             XposedBridge.hookMethod(toggle, new XC_MethodHook() {
                 @Override
@@ -1231,9 +1242,9 @@ public final class RuntimeBootstrap {
 
         // 某些路径通过 p0(...) 直接重建按钮容器，补充一次延迟兜底注入
         try {
-            Method p0 = idleClass.getDeclaredMethod("p0", int.class,
+            Method p0 = HostAnchors.declaredMethodAny(idleClass, new Class<?>[]{int.class,
                     Class.forName("com.bytedance.common_biz.tool_bar.view.views.CandidateIdleView$e", true, targetLoader),
-                    String.class);
+                    String.class}, "u0", "p0");
             XposedBridge.hookMethod(p0, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
@@ -1339,60 +1350,19 @@ public final class RuntimeBootstrap {
 
     // ---------------------------------------------------------------------
     // Clipboard auto-close (single lightweight click hook, no drawing cost)
-    // Official 1.5.10 uses ClipboardHistory.e0 as the synthetic item click
-    // listener.  Case 0 commits a clipboard entry; after that we hide the
-    // clipboard container through the host's own N0(false, 0, false, u2) path.
+    // Clipboard item click listener: ClipboardHistory.e0 (1.5.11) or .i0 (1.5.13).
+    // Fields a (adapter) and b (holder) are unchanged; hide the clipboard panel
+    // through InputViewRoot's (ZIZ Function0)V method after a commit.
     // ---------------------------------------------------------------------
     private static void installClipboardAutoCloseHook() throws Exception {
-        final Class<?> listenerClass = Class.forName(
-                "com.bytedance.android.input.keyboard.ClipboardHistory.e0", true, targetLoader);
+        final Class<?> listenerClass = findClipboardClickListenerClass();
         final Method onClick = listenerClass.getDeclaredMethod("onClick", View.class);
-        // 1.5.10: synthetic switch-case field "a":I. 1.5.11 dropped the switch
-        // (e0 handles only the clipboard branch), so the field is optional.
-        Field caseField = null;
-        try {
-            Field candidate = listenerClass.getDeclaredField("a");
-            candidate.setAccessible(true);
-            if (candidate.getType() == int.class) caseField = candidate;
-        } catch (Throwable ignored) {
-        }
-        final Field switchCase = caseField;
-        final boolean hasSwitchCase = switchCase != null;
         final Class<?> rootClass = Class.forName(
                 "com.bytedance.android.input.keyboard.areacontrol.InputViewRoot", true, targetLoader);
-        // The callback interface (jv0.a on 1.5.10 -> iv0.a on 1.5.11) and the
-        // implementation class (u2 -> v2) were repackaged. Discover the N0
-        // overload from its signature instead of hard-coding either name.
-        Method hideMethod = null;
-        Class<?> callbackInterface = null;
-        for (Method candidate : rootClass.getDeclaredMethods()) {
-            if (!"N0".equals(candidate.getName())) continue;
-            Class<?>[] types = candidate.getParameterTypes();
-            if (types.length == 4 && types[0] == boolean.class && types[1] == int.class
-                    && types[2] == boolean.class) {
-                hideMethod = candidate;
-                callbackInterface = types[3];
-                break;
-            }
-        }
+        Method hideMethod = HostAnchors.hidePanelMethod(rootClass);
         if (hideMethod == null) throw new NoSuchMethodException("InputViewRoot.N0");
         final Method hideContainer = hideMethod;
-        final Class<?> callbackInterfaceFinal = callbackInterface;
-        Constructor<?> hideCtor = null;
-        for (String candidateName : new String[]{
-                "com.bytedance.android.input.keyboard.areacontrol.v2",
-                "com.bytedance.android.input.keyboard.areacontrol.u2"}) {
-            try {
-                Class<?> candidateClass = Class.forName(candidateName, true, targetLoader);
-                if (callbackInterfaceFinal.isAssignableFrom(candidateClass)) {
-                    hideCtor = candidateClass.getConstructor(rootClass, boolean.class);
-                    break;
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-        if (hideCtor == null) throw new NoSuchMethodException("InputViewRoot hide callback");
-        final Constructor<?> hideCallbackCtor = hideCtor;
+        final Class<?> callbackInterfaceFinal = hideMethod.getParameterTypes()[3];
 
         XposedBridge.hookMethod(onClick, new XC_MethodHook() {
             @Override
@@ -1400,18 +1370,78 @@ public final class RuntimeBootstrap {
                 try {
                     if (!"true".equals(Bridge.getConfig("clipboard_auto_close"))) return;
                     if (!listenerClass.isInstance(param.thisObject)) return;
-                    if (hasSwitchCase && switchCase.getInt(param.thisObject) != 0) return;
                     if (param.args == null || param.args.length == 0 || !(param.args[0] instanceof View)) return;
                     View root = findInputViewRoot((View) param.args[0], rootClass);
+                    if (root == null) root = findActiveInputViewRoot(rootClass);
                     if (root == null) return;
-                    Object callback = hideCallbackCtor.newInstance(root, false);
-                    hideContainer.invoke(root, false, 0, false, callback);
+                    final Object rootObj = root;
+                    // Wait one main-loop turn so the native click handler
+                    // finishes committing/animating before we close the panel.
+                    root.post(() -> {
+                        try {
+                            Object callback = HostAnchors.hidePanelCallback(
+                                    callbackInterfaceFinal, rootObj, true);
+                            hideContainer.invoke(rootObj, false, 0, false, callback);
+                        } catch (Throwable error) {
+                            Bridge.logError("clipboard auto-close invoke", unwrap(error));
+                        }
+                    });
+                    return;
                 } catch (Throwable error) {
                     Bridge.logError("clipboard auto-close", unwrap(error));
                 }
             }
         });
         Bridge.log("clipboard auto-close hook installed");
+    }
+
+    private static Class<?> clipboardListenerClass;
+    private static Class<?> commonPhraseClickClass;
+
+    private static Class<?> findCommonPhraseClickClass() throws Exception {
+        if (commonPhraseClickClass != null) return commonPhraseClickClass;
+        for (String name : new String[]{
+                "com.bytedance.android.input.keyboard.commonphrase.k0",
+                "com.bytedance.android.input.fragment.settings.m0"}) {
+            try {
+                Class<?> candidate = Class.forName(name, true, targetLoader);
+                Field caseField = findField(candidate, "a");
+                if (caseField == null || caseField.getType() != int.class) continue;
+                Method onClick = candidate.getDeclaredMethod("onClick", View.class);
+                if (onClick == null) continue;
+                // Confirm this listener holds Object b/c for adapter/holder.
+                try {
+                    Field b = findField(candidate, "b");
+                    Field c = findField(candidate, "c");
+                    if (b == null || c == null || b.getType() != Object.class || c.getType() != Object.class) continue;
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                commonPhraseClickClass = candidate;
+                return candidate;
+            } catch (Throwable ignored) {
+            }
+        }
+        throw new ClassNotFoundException("CommonPhrase row click listener not found");
+    }
+
+    private static Class<?> findClipboardClickListenerClass() throws Exception {
+        if (clipboardListenerClass != null) return clipboardListenerClass;
+        try {
+            Class<?> direct = Class.forName(
+                    "com.bytedance.android.input.keyboard.ClipboardHistory.i0", true, targetLoader);
+            Field a = findField(direct, "a");
+            if (a != null && a.getType().getSimpleName().equals("ClipboardHistoryItemAdapter")
+                    && findField(direct, "b") != null) {
+                clipboardListenerClass = direct;
+                return direct;
+            }
+        } catch (Throwable ignored) {
+        }
+        Class<?> fallback = Class.forName(
+                "com.bytedance.android.input.keyboard.ClipboardHistory.e0", true, targetLoader);
+        clipboardListenerClass = fallback;
+        return fallback;
     }
 
     private static View findInputViewRoot(View view, Class<?> rootClass) {
@@ -1430,8 +1460,7 @@ public final class RuntimeBootstrap {
      * it works independently of the donor's filtered LSHook graph.
      */
     private static void installClipboardMoveToTopHook() throws Exception {
-        final Class<?> listenerClass = Class.forName(
-                "com.bytedance.android.input.keyboard.ClipboardHistory.e0", true, targetLoader);
+        final Class<?> listenerClass = findClipboardClickListenerClass();
         Method onClick = listenerClass.getDeclaredMethod("onClick", View.class);
         XposedBridge.hookMethod(onClick, new XC_MethodHook() {
             @Override
@@ -1461,7 +1490,7 @@ public final class RuntimeBootstrap {
         Bridge.log("clipboard move-to-top hook installed");
     }
 
-    /** Auto-close the common-phrase panel on a plain row tap (official 1.5.11). */
+    /** Auto-close the common-phrase panel on a plain row tap (official 1.5.11/1.5.13). */
     private static void installCommonPhraseRowCloseHook() throws Exception {
         final Class<?> adapterClass = Class.forName(
                 "com.bytedance.android.input.keyboard.commonphrase.CommonPhraseItemAdapter",
@@ -1474,18 +1503,22 @@ public final class RuntimeBootstrap {
         final Method closeMethod = themeManagerClass.getMethod(
                 "closeCommonPhrasePanelByRoot", rootClass);
 
-        Class<?> clickClass = Class.forName(
-                "com.bytedance.android.input.fragment.settings.m0", true, targetLoader);
+        Class<?> clickClass = findCommonPhraseClickClass();
         Method onClick = clickClass.getDeclaredMethod("onClick", View.class);
         XposedBridge.hookMethod(onClick, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 try {
                     if (!"true".equals(Bridge.getConfig("common_phrase_auto_close"))) return;
-                    Field caseField = findField(param.thisObject.getClass(), "a");
-                    if (caseField == null || caseField.getInt(param.thisObject) != 1) return;
-                    Object adapter = findField(param.thisObject.getClass(), "b").get(param.thisObject);
-                    Object holder = findField(param.thisObject.getClass(), "c").get(param.thisObject);
+                    Field bField = findField(param.thisObject.getClass(), "b");
+                    Field cField = findField(param.thisObject.getClass(), "c");
+                    if (bField == null || cField == null) return;
+                    Object first = bField.get(param.thisObject);
+                    Object second = cField.get(param.thisObject);
+                    Object adapter = adapterClass.isInstance(first) ? first
+                            : adapterClass.isInstance(second) ? second : null;
+                    Object holder = holderClass.isInstance(first) ? first
+                            : holderClass.isInstance(second) ? second : null;
                     if (!adapterClass.isInstance(adapter) || !holderClass.isInstance(holder)) return;
                     if (!isPlainPhraseCommitClick(adapter, holder)) return;
                     View clickedView = param.args != null && param.args.length > 0
@@ -1511,9 +1544,9 @@ public final class RuntimeBootstrap {
 
     private static boolean isPlainPhraseCommitClick(Object adapter, Object holder) {
         try {
-            Object phraseView = findField(holder.getClass(), "s").get(holder);
+            if (holder == null || adapter == null) return false;
             Object cpView = adapter.getClass().getField("b").get(adapter);
-            if (phraseView == null || cpView == null) return false;
+            if (cpView == null) return false;
             Object selection = cpView.getClass().getMethod("getSelection$app_arm64Release").invoke(cpView);
             boolean selMode = findField(selection.getClass(), "d").getBoolean(selection);
             if (selMode) return false;
@@ -1683,8 +1716,12 @@ public final class RuntimeBootstrap {
         final Class<?> rootClass = Class.forName(
                 "com.bytedance.android.input.keyboard.areacontrol.InputViewRoot", true, targetLoader);
         // Official 1.5.10 renamed the donor's S()/z() pair to e0()/G().
-        final Method predicate = rootClass.getDeclaredMethod("e0");
-        final Method boardName = rootClass.getDeclaredMethod("G");
+        // 1.5.13 renamed them again to i0()/J().
+        Method pred = HostAnchors.declaredMethodAny(rootClass, new Class<?>[0], "i0", "e0");
+        Method bName = HostAnchors.declaredMethodAny(rootClass, new Class<?>[0], "J", "G");
+        if (pred == null || bName == null) throw new NoSuchMethodException("InputViewRoot predicate/boardName");
+        final Method predicate = pred;
+        final Method boardName = bName;
         XposedBridge.hookMethod(predicate, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {

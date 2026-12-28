@@ -42,6 +42,7 @@ import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import work.doubao.gesture.runtime.Bridge;
+import work.doubao.gesture.runtime.HostAnchors;
 
 /** 文字编辑面板：复用豆包原生工具栏槽位，并挂到原生键盘子面板容器中显示。 */
 public class TextEditPanel {
@@ -53,6 +54,7 @@ public class TextEditPanel {
     private static final String PREF_BUTTON_KEY = "button_key";
     private static final String PREF_REMOVED = "removed";
     private static final String PREF_USER_ORDERED = "user_ordered";
+    // 1.5.11 fallbacks; resolved dynamically by resource name at runtime.
     private static final int RES_MAIN_CONTAINER = 0x7f0a04b0;
     private static final int RES_NATIVE_CANDIDATE_BAR = 0x7f0a058c;
     private static final String TAG_PANEL = "doubao_text_edit_panel";
@@ -308,7 +310,7 @@ public class TextEditPanel {
     }
 
     private static Object createButtonModel(Object config, boolean visible) throws Exception {
-        Class<?> modelClass = Class.forName("fm.b", false, config.getClass().getClassLoader());
+        Class<?> modelClass = HostAnchors.loadFirst(config.getClass().getClassLoader(), "jm.c", "fm.b");
         int iconRes = 0;
         Integer disabledRes = null;
         try {
@@ -754,29 +756,27 @@ public class TextEditPanel {
     }
 
     private static ViewGroup resolveMainContainer(View root, InputViewRoot inputRoot) {
-        View container = inputRoot != null ? inputRoot.findViewById(RES_MAIN_CONTAINER) : null;
-        if (container == null) container = root.findViewById(RES_MAIN_CONTAINER);
+        Context ctx = root.getContext();
+        int id = HostAnchors.resId(ctx, "keyboard_main_container_area", "id", RES_MAIN_CONTAINER);
+        View container = inputRoot != null ? inputRoot.findViewById(id) : null;
+        if (container == null) container = root.findViewById(id);
         return container instanceof ViewGroup ? (ViewGroup) container : null;
     }
 
     private static View resolveToolbar(View root, InputViewRoot inputRoot, ViewGroup container) {
-        View toolbar = container.findViewById(RES_NATIVE_CANDIDATE_BAR);
+        int id = HostAnchors.resId(root.getContext(), "native_candidate_bar", "id", RES_NATIVE_CANDIDATE_BAR);
+        View toolbar = container.findViewById(id);
         if (toolbar == null && inputRoot != null) {
-            toolbar = inputRoot.findViewById(RES_NATIVE_CANDIDATE_BAR);
+            toolbar = inputRoot.findViewById(id);
         }
-        if (toolbar == null) toolbar = root.findViewById(RES_NATIVE_CANDIDATE_BAR);
+        if (toolbar == null) toolbar = root.findViewById(id);
         return toolbar;
     }
 
     private static View resolveKeyboardView(InputViewRoot inputRoot, ViewGroup container) {
         if (inputRoot != null) {
-            try {
-                Field field = inputRoot.getClass().getDeclaredField("o");
-                field.setAccessible(true);
-                Object value = field.get(inputRoot);
-                if (value instanceof View) return (View) value;
-            } catch (Throwable ignored) {
-            }
+            Object value = HostAnchors.ivrKeyboardView(inputRoot);
+            if (value instanceof View) return (View) value;
         }
         return container != null ? findViewBySimpleName(container, "KeyboardView") : null;
     }
@@ -784,9 +784,11 @@ public class TextEditPanel {
     private static void showSubView(InputViewRoot inputRoot, View target) {
         if (inputRoot == null || target == null) return;
         try {
-            Method method = inputRoot.getClass().getDeclaredMethod(
-                    "L0", ViewGroup.class, boolean.class);
-            method.setAccessible(true);
+            Method method = HostAnchors.showSubViewMethod(inputRoot.getClass());
+            if (method == null) {
+                Bridge.logError("text edit show sub view", new NoSuchMethodException("InputViewRoot show sub view"));
+                return;
+            }
             method.invoke(inputRoot, target, true);
         } catch (Throwable error) {
             Bridge.logError("text edit show sub view", error);
@@ -878,9 +880,8 @@ public class TextEditPanel {
         }
         if (inputRoot != null) {
             try {
-                Method method = inputRoot.getClass().getDeclaredMethod("E");
-                method.setAccessible(true);
-                Object value = method.invoke(inputRoot);
+                Method method = HostAnchors.toolbarHeightMethod(inputRoot.getClass());
+                Object value = method != null ? method.invoke(inputRoot) : null;
                 if (value instanceof Integer && (Integer) value > 0) return (Integer) value;
             } catch (Throwable ignored) {
             }

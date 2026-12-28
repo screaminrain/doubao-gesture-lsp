@@ -2696,12 +2696,8 @@ public final class LSHook {
     }
 
     public static RelativeLayout ivrKeyboardView(Object obj) {
-        Object appFieldResolved = getAppFieldResolved(Resolved.IVR_KEYBOARD_VIEW_FIELD, obj);
-        if (appFieldResolved == null || (appFieldResolved instanceof RelativeLayout)) {
-            return (RelativeLayout) appFieldResolved;
-        }
-        Log.e(TAG, "访问器类型不符: com.bytedance.android.input.keyboard.areacontrol.InputViewRoot#o 期望 RelativeLayout，实际 " + appFieldResolved.getClass().getName());
-        return null;
+        Object keyboard = work.doubao.gesture.runtime.HostAnchors.ivrKeyboardView(obj);
+        return keyboard instanceof RelativeLayout ? (RelativeLayout) keyboard : null;
     }
 
     public static FrameLayout ivrLookupBoard(Object obj) {
@@ -2709,7 +2705,16 @@ public final class LSHook {
     }
 
     public static void ivrShowClipboardHistory(Object obj, boolean z) {
-        callAppInstanceResolved(Resolved.IVR_SHOW_CLIPBOARD_HISTORY, obj, Boolean.valueOf(z));
+        if (obj == null) return;
+        try {
+            java.lang.reflect.Method m = work.doubao.gesture.runtime.HostAnchors
+                    .hidePanelMethod(obj.getClass());
+            if (m == null) return;
+            Object cb = work.doubao.gesture.runtime.HostAnchors
+                    .hidePanelCallback(m.getParameterTypes()[3], obj, true);
+            m.invoke(obj, Boolean.valueOf(z), Integer.valueOf(0), Boolean.FALSE, cb);
+        } catch (Throwable ignored) {
+        }
     }
 
     public static void ivrShowClipboardPhrase(Object obj, boolean z, int i, boolean z2) {

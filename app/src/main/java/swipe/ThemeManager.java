@@ -34,6 +34,7 @@ import com.bytedance.android.input.keyboard.commonphrase.CommonPhraseItemAdapter
 import com.bytedance.android.input.keyboard.commonphrase.CommonPhraseView;
 import java.io.File;
 import java.lang.reflect.Method;
+import work.doubao.gesture.runtime.HostAnchors;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -153,39 +154,15 @@ public class ThemeManager {
 
     private static void hideCommonPhraseContainer(InputViewRoot inputViewRoot) {
         try {
-            Object container = LSHook.getAppField(inputViewRoot, "e1");
+            Object container = HostAnchors.ivrCommonPhraseContainer(inputViewRoot);
             if (container instanceof ClipboardCommonPhraseContainer
                     && ((View) container).getVisibility() != View.VISIBLE) {
                 return;
             }
-            // 1.5.11: N0(show=false, type=0, animate=false, callback) is the host's
-            // own close path for the shared ClipboardCommonPhraseContainer.
-            Object callback = null;
-            for (Method m : inputViewRoot.getClass().getMethods()) {
-                Class<?>[] types = m.getParameterTypes();
-                if (m.getName().equals("N0") && types.length == 4
-                        && types[0] == boolean.class && types[1] == int.class
-                        && types[2] == boolean.class) {
-                    if (callback == null) {
-                        for (String name : new String[]{
-                                "com.bytedance.android.input.keyboard.areacontrol.v2",
-                                "com.bytedance.android.input.keyboard.areacontrol.u2"}) {
-                            try {
-                                Class<?> cbCls = Class.forName(name);
-                                if (types[3].isAssignableFrom(cbCls)) {
-                                    callback = cbCls.getConstructor(inputViewRoot.getClass(), boolean.class)
-                                            .newInstance(inputViewRoot, Boolean.FALSE);
-                                    break;
-                                }
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                    }
-                    if (callback == null) return;
-                    m.invoke(inputViewRoot, Boolean.FALSE, Integer.valueOf(0), Boolean.FALSE, callback);
-                    return;
-                }
-            }
+            Method m = HostAnchors.hidePanelMethod(inputViewRoot.getClass());
+            if (m == null) return;
+            Object callback = HostAnchors.hidePanelCallback(m.getParameterTypes()[3], inputViewRoot, true);
+            m.invoke(inputViewRoot, Boolean.FALSE, Integer.valueOf(0), Boolean.FALSE, callback);
         } catch (Throwable th) {
             Log.e("ThemeManager", "[cp.close] 关闭常用语面板失败", th);
         }
@@ -1148,28 +1125,37 @@ public class ThemeManager {
 
     public static void setKeyboardVisible(boolean z) {
         InputViewRoot inputViewRoot;
-        RelativeLayout relativeLayoutIvrKeyboardView;
+        View keyboardView;
         InputView inputView = ImeService.P;
-        if (inputView == null || (inputViewRoot = inputView.d) == null || (relativeLayoutIvrKeyboardView = LSHook.ivrKeyboardView(inputViewRoot)) == null) {
+        if (inputView == null
+                || (inputViewRoot = (InputViewRoot) HostAnchors.mainInputViewRoot(inputView)) == null
+                || (keyboardView = (View) HostAnchors.ivrKeyboardView(inputViewRoot)) == null) {
             return;
         }
         if (!z) {
-            relativeLayoutIvrKeyboardView.setVisibility(8);
+            keyboardView.setVisibility(8);
             return;
         }
-        if (LSHook.ivrAsrLongPressVisible(inputViewRoot) || wordSegToolbar != null) {
-            return;
+        if (wordSegToolbar != null) return;
+        for (String simpleName : new String[]{
+                "AsrLongPressView", "ClipboardCommonPhraseContainer", "EmojiLayout", "HandWritingLookupBoardView"}) {
+            View sub = findVisibleViewByClass(inputViewRoot, simpleName);
+            if (sub != null && sub.getVisibility() == View.VISIBLE) return;
         }
-        FrameLayout frameLayoutIvrClipboardPhrase = LSHook.ivrClipboardPhrase(inputViewRoot);
-        if (frameLayoutIvrClipboardPhrase == null || frameLayoutIvrClipboardPhrase.getVisibility() != 0) {
-            FrameLayout frameLayoutIvrEmojiLayout = LSHook.ivrEmojiLayout(inputViewRoot);
-            if (frameLayoutIvrEmojiLayout == null || frameLayoutIvrEmojiLayout.getVisibility() != 0) {
-                FrameLayout frameLayoutIvrLookupBoard = LSHook.ivrLookupBoard(inputViewRoot);
-                if (frameLayoutIvrLookupBoard == null || frameLayoutIvrLookupBoard.getVisibility() != 0) {
-                    relativeLayoutIvrKeyboardView.setVisibility(0);
-                }
+        keyboardView.setVisibility(0);
+    }
+
+    private static View findVisibleViewByClass(View root, String simpleName) {
+        if (root == null) return null;
+        if (root.getClass().getName().endsWith("." + simpleName)) return root;
+        if (root instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup) root;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = findVisibleViewByClass(group.getChildAt(i), simpleName);
+                if (found != null) return found;
             }
         }
+        return null;
     }
 
     public static void startGlowChain(View view, Rect rect, int i, int i2) throws NumberFormatException {

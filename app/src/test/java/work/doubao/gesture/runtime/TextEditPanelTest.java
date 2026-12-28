@@ -58,11 +58,37 @@ public class TextEditPanelTest {
         Path src = locate("src/main/java/work/doubao/gesture/runtime/RuntimeBootstrap.java");
         String code = new String(Files.readAllBytes(src), StandardCharsets.UTF_8);
         assertTrue(code.contains("fm.d$a"));
+        assertTrue(code.contains("jm.e$a"));
+        assertTrue(code.contains("jm.c"));
         assertTrue(code.contains("OptionItemView"));
         assertTrue(code.contains("y7.q"));
+        assertTrue(code.contains("z7.n"));
         assertTrue(code.contains("y7.u"));
+        assertTrue(code.contains("z7.s"));
+        assertTrue(code.contains("remapResources"));
+        assertTrue(code.contains("HostAnchors"));
         assertTrue(code.contains("mTextEditConfigChanged"));
         assertTrue(code.contains("onConfigurationChanged"));
+    }
+
+    @Test
+    public void hostAnchorsSupport1511And1513() throws Exception {
+        Path src = locate("src/main/java/work/doubao/gesture/runtime/HostAnchors.java");
+        String code = new String(Files.readAllBytes(src), StandardCharsets.UTF_8);
+        assertTrue(code.contains("\"Q0\""));
+        assertTrue(code.contains("\"L0\""));
+        assertTrue(code.contains("\"S0\""));
+        assertTrue(code.contains("\"N0\""));
+        assertTrue(code.contains("hidePanelCallback"));
+        assertTrue(code.contains("mainInputViewRoot"));
+        assertTrue(code.contains("ivrKeyboardView"));
+        assertTrue(code.contains("ivrTranslateVisible"));
+        assertTrue(code.contains("Proxy.newProxyInstance"));
+
+        Path resolved = locate("src/main/java/swipe/Resolved.java");
+        String resolvedCode = new String(Files.readAllBytes(resolved), StandardCharsets.UTF_8);
+        assertTrue(resolvedCode.contains("public static void remapResources("));
+        assertTrue(!resolvedCode.contains("public static final int RES_"));
     }
 
     private static Path locate(String relative) {

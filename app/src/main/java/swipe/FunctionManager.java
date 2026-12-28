@@ -21,6 +21,7 @@ import com.bytedance.android.doubaoime.ImeService;
 import com.bytedance.android.doubaoime.KeyboardJni;
 import com.bytedance.android.input.keyboard.InputView;
 import com.bytedance.android.input.keyboard.areacontrol.InputViewRoot;
+import work.doubao.gesture.runtime.HostAnchors;
 import moe.shizuku.server.IShizukuService;
 import rikka.shizuku.Shizuku;
 import work.doubao.gesture.runtime.AppLaunchSettings;
@@ -850,9 +851,11 @@ public class FunctionManager {
     }
 
     public static boolean isTranslateBoxVisible() {
-        InputViewRoot inputViewRoot;
+        Object inputViewRoot;
         InputView inputView = ImeService.P;
-        return (inputView == null || (inputViewRoot = inputView.d) == null || inputViewRoot.s) ? false : true;
+        if (inputView == null
+                || (inputViewRoot = HostAnchors.mainInputViewRoot(inputView)) == null) return false;
+        return !HostAnchors.ivrTranslateVisible(inputViewRoot);
     }
 
     private static void nativeSetTranslateBoxCursorSurroundText(String str, String str2) {

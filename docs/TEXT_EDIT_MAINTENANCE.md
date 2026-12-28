@@ -1,6 +1,6 @@
 # 豆包下滑手势「文字编辑」功能维护说明
 
-> 适用基线：`2.1.53`（`versionCode 20063`）
+> 适用基线：`2.1.54`（`versionCode 20064`）
 >
 > 项目目录：`C:\Users\Administrator\Desktop\豆包下滑LSP源码\DoubaoGestureLSP`
 >
@@ -27,6 +27,7 @@
 | `app/src/main/java/swipe/FunctionManager.java` | 下滑动作表注册 `textedit`，动作索引 22 |
 | `app/src/main/java/swipe/SwipeSettingsUI.java` | 「附加功能」中的原生工具栏显示开关 |
 | `app/src/main/java/swipe/Resolved.java` | 原生键盘根布局、候选栏等公共资源 ID 与锚点 |
+| `app/src/main/java/work/doubao/gesture/runtime/HostAnchors.java` | 1.5.11 / 1.5.13 双版本宿主类、方法、字段与资源 ID 解析 |
 | `app/src/test/java/work/doubao/gesture/runtime/TextEditPanelTest.java` | 关键入口和 Hook 方法的源码断言 |
 | `tools/sign-release.ps1` | 测试、Release 构建、签名、zipalign、SHA-256 |
 
@@ -39,20 +40,45 @@
             └─ doOpen(context)
                  ├─ 找到 keyboard_main_container_area
                   ├─ 构建竖屏圆盘或横屏 3×6 网格面板
-                 ├─ 调用 InputViewRoot.L0(content, true) 显示
+                 ├─ 调用 InputViewRoot.Q0 / L0(content, true) 显示（HostAnchors.showSubViewMethod）
                  └─ positionOverlay() 保留顶部原生工具栏
 
 豆包原生工具栏按钮
-  └─ CandidateIdleView.W(name, ...)
+  └─ CandidateIdleView.Z / W(name, ...)
        ├─ 面板打开：关闭并消费第一次点击
        └─ name == btn_toolbar_voice_send：打开/收起文字编辑
 
 豆包原生工具栏定制
-  ├─ fm.d$a 解析工具栏配置
+  ├─ jm.e$a（1.5.13）/ fm.d$a（1.5.11）解析工具栏配置
   ├─ OptionItemView 显示宫格名称/图标
-  ├─ y7.q 处理拖拽、移除、加回
-  └─ y7.u 处理按钮显示开关
+  ├─ z7.n（1.5.13）/ y7.q（1.5.11）处理拖拽、移除、加回
+  └─ z7.s（1.5.13）/ y7.u（1.5.11）处理按钮显示开关
 ```
+
+## 3.1 1.5.11 与 1.5.13 双版本锚点对照（2.1.54 起）
+
+1.5.13 做了混淆重打包与资源重排，硬编码 1.5.11 混淆名或 `0x7f0a...` 字面量会直接失效。当前代码统一走 `HostAnchors` + `Resolved.remapResources` 动态解析，不再在热路径写死单一版本字段：
+
+| 目标 | 1.5.11 | 1.5.13 | 解析方式 |
+| --- | --- | --- | --- |
+| 按钮模型类 | `fm.b` | `jm.c` | `HostAnchors.loadFirst`（字段 `a` String / `b` int / `c` Z / `d` Integer 不变） |
+| 工具栏配置类 / 解析器 | `fm.d` / `fm.d$a` | `jm.e` / `jm.e$a` | `HostAnchors.loadFirst`（`a` List、`b` int、`c`/`d` 静态 Map 不变） |
+| 拖拽/移除监听 | `y7.q` | `z7.n` | `HostAnchors.loadFirst`（`a(List)Z`、`b(String)V`） |
+| 按钮可见性开关 | `y7.u.f(String,Z)` | `z7.s.f(String,Z)` | `HostAnchors.loadFirst` |
+| 工具栏空闲视图刷新/点击/图标/重建 | `l0` / `W` / `t` / `p0`（mode 字段 `k`） | `q0` / `Z` / `v` / `u0`（mode 字段 `l`） | 按参数签名 `declaredMethodAny` / `declaredFieldAny` |
+| `InputViewRoot` 显示子视图 | `L0(ViewGroup,Z)V` | `Q0(ViewGroup,Z)V` | `HostAnchors.showSubViewMethod` |
+| `InputViewRoot` 工具栏高度 | `E()I` | `H()I`（1.5.13 的 `E()` 返回 `LayoutParams`，必须校验返回 `int`） | `HostAnchors.toolbarHeightMethod` |
+| `InputViewRoot` 隐藏/显示共享面板 | `N0(ZIZLiv0/a;)V` | `S0(ZIZLnv0/a;)V` | `HostAnchors.hidePanelMethod` + `hidePanelCallback`（JDK Proxy 调 `setNativeCandidateBarVisible`） |
+| `InputViewRoot` 键盘 View 字段 | `o` | `p` | `HostAnchors.ivrKeyboardView`（按类型 `KeyboardView` 匹配） |
+| `InputViewRoot` 常用语容器字段 | `e1` | `g1` | `HostAnchors.ivrCommonPhraseContainer` |
+| `InputView` 主 `InputViewRoot` 字段 | `d` | `h` | `HostAnchors.mainInputViewRoot`（先按版本号 `100512000` 选序再按类型校验） |
+| 横屏 26 键数字全宽判断 Java 入口 | `e0()Z` / 板名 `G()` | `i0()Z` / 板名 `J()` | `declaredMethodAny` |
+| 剪贴板条目点击监听 | `ClipboardHistory.e0` | `ClipboardHistory.i0`（1.5.11 的 `i0` 是无关监听器！） | `findClipboardClickListenerClass` 校验 `a` 字段类型为 `ClipboardHistoryItemAdapter` |
+| 常用语行点击监听 | `fragment.settings.m0` | `keyboard.commonphrase.k0` | `findCommonPhraseClickClass`（`a:int`、`b:Object`、`c:Object`），运行时按 adapter/holder 实际类型识别 |
+
+资源 ID：1.5.13 大量 `id` 资源偏移（例如 `keyboard_main_container_area` `0x7f0a04b0 -> 0x7f0a04b7`，`keyboard_whole` `0x7f0a04b9 -> 0x7f0a04c0`，`native_candidate_bar` `0x7f0a058c -> 0x7f0a0593`）。`Resolved` 的 41 个 `RES_*` 已全部改为可变静态字段，在 `RuntimeBootstrap.resolveRuntime()` 开头调用 `Resolved.remapResources(appContext)` 按资源名重新查询；`TextEditPanel` 内部容器查找也改用 `HostAnchors.resId(context, name, type, fallback)`。
+
+原生补丁 `.so`：`IsLandscape26SplitEnabled` 首条 `ldrb w0, [x8, #imm]` 在 1.5.11 是 `0x397cc100`、1.5.13 是 `0x39702100`（函数首字是 `adrp` `0xd000...`，不在原 3 字精确匹配范围内）。`libdoubao_ime_patch.so` 在虚拟地址 `0x4ec0` 改为对前 8 个 32 位字做掩码扫描 `(word & 0xffc003e0) == 0x39400100`，命中后用 `index` 跳转到 `0x4fa0` 原有校验逻辑。`tools/check-target-anchors.py` 现在内置纯 Python ELF 解析与补丁字节检查，不需要 `lief` 也能跑完整 30 项检查。
 
 ## 4. 入口注册
 
@@ -524,8 +550,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\sign-release.ps1
 
 ## 14. 当前发布与备份
 
-- GitHub Release：`https://github.com/screaminrain/doubao-gesture-lsp/releases/tag/v2.1.53`
-- 当前 APK：`dist\DoubaoGestureLSP-2.1.53.apk`
+- GitHub Release：`https://github.com/screaminrain/doubao-gesture-lsp/releases/tag/v2.1.54`
+- 当前 APK：`dist\DoubaoGestureLSP-2.1.54.apk`（适配豆包 1.5.11 / 1.5.13）
 - 本地备份根目录：`C:\Users\Administrator\Desktop\豆包下滑LSP源码\backups\`（每个版本一个子目录）
 - 关键本地资产（均已被 `.gitignore` 忽略，切勿上传公开仓库）：
   - `keystore/`：签名私钥与密码配置，换电脑或重装前务必备份；丢失后无法覆盖安装旧版。
