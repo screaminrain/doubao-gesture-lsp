@@ -391,11 +391,11 @@ public final class AppPicker {
                 IntentFilter filter = new IntentFilter();
                 filter.addAction(AppListReceiver.ACTION_ITEM);
                 filter.addAction(AppListReceiver.ACTION_DONE);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-                } else {
-                    context.registerReceiver(receiver, filter);
-                }
+                // Replies cross from the module's :applist process into the host IME.
+                // API 26 added this overload, with implicit export before API 33.
+                int receiverFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                        ? Context.RECEIVER_EXPORTED : 0;
+                context.registerReceiver(receiver, filter, receiverFlags);
                 registered = true;
             } catch (Throwable error) {
                 Bridge.logError("register app list receiver", error);

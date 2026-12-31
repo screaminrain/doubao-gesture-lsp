@@ -3,6 +3,7 @@ package work.doubao.gesture.runtime;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Activity;
@@ -10,19 +11,25 @@ import android.content.Context;
 import android.inputmethodservice.InputMethodService;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.ExtractedText;
+import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.RelativeLayout;
 import android.widget.TextView;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -59,6 +66,59 @@ public class TextEditPanelLayoutTest {
         @Implementation
         protected static Object getService() {
             return fakeService;
+        }
+    }
+
+    @Test
+    public void drawingHelpersReuseObjectsAndRefreshThemeWithoutChangingRepeatedFrames() throws Exception {
+        Context context = org.robolectric.RuntimeEnvironment.getApplication();
+        Field selection = TextEditPanel.class.getDeclaredField("selectMode");
+        selection.setAccessible(true);
+        boolean previousSelection = selection.getBoolean(null);
+        boolean previousDark = darkMode;
+        try {
+            selection.setBoolean(null, false);
+            for (String name : new String[]{"IndicatorView", "PadDiscView", "SelectCircleView"}) {
+                Class<?> type = Class.forName("swipe.TextEditPanel$" + name);
+                java.lang.reflect.Constructor<?> constructor = type.getDeclaredConstructor(Context.class);
+                constructor.setAccessible(true);
+                View view = (View) constructor.newInstance(context);
+                view.layout(0, 0, 80, 80);
+                String[] fields = "IndicatorView".equals(name)
+                        ? new String[]{"fill", "stroke", "path"} : new String[]{"fill"};
+                Object[] cached = new Object[fields.length];
+                for (int i = 0; i < fields.length; i++) {
+                    Field field = type.getDeclaredField(fields[i]);
+                    field.setAccessible(true);
+                    cached[i] = field.get(view);
+                    assertNotNull(cached[i]);
+                    assertTrue(java.lang.reflect.Modifier.isFinal(field.getModifiers()));
+                }
+                darkMode = false;
+                Bitmap first = Bitmap.createBitmap(80, 80, Bitmap.Config.ARGB_8888);
+                Bitmap repeated = Bitmap.createBitmap(80, 80, Bitmap.Config.ARGB_8888);
+                Bitmap night = Bitmap.createBitmap(80, 80, Bitmap.Config.ARGB_8888);
+                try {
+                    view.draw(new Canvas(first));
+                    view.draw(new Canvas(repeated));
+                    assertTrue(name + " repeats the same geometry", first.sameAs(repeated));
+                    darkMode = true;
+                    view.draw(new Canvas(night));
+                    assertFalse(name + " refreshes theme colors", first.sameAs(night));
+                    for (int i = 0; i < fields.length; i++) {
+                        Field field = type.getDeclaredField(fields[i]);
+                        field.setAccessible(true);
+                        assertSame(cached[i], field.get(view));
+                    }
+                } finally {
+                    first.recycle();
+                    repeated.recycle();
+                    night.recycle();
+                }
+            }
+        } finally {
+            selection.setBoolean(null, previousSelection);
+            darkMode = previousDark;
         }
     }
 
@@ -484,6 +544,296 @@ public class TextEditPanelLayoutTest {
         } finally {
             fakeService = previous;
         }
+    }
+
+    private static final class ToolbarModel {
+        final String a;
+        final int b;
+        final boolean c;
+        final Integer d;
+
+        ToolbarModel(int icon, Integer disabled, boolean shown, String name) {
+            a = name;
+            b = icon;
+            c = shown;
+            d = disabled;
+        }
+    }
+
+    private static final class ToolbarConfig {
+        final List<ToolbarModel> a;
+        final int b;
+
+        ToolbarConfig(List<ToolbarModel> items, int alignment) {
+            a = items;
+            b = alignment;
+        }
+    }
+
+    @Test
+    public void toolbarInjectionTracksReorderRemovalAndReaddition() {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        TextEditPanel.onIdleToolbarRefreshed(activity.getWindow().getDecorView());
+        ToolbarModel first = new ToolbarModel(1, null, true, "other");
+        ToolbarModel edit = new ToolbarModel(2, 3, true, TextEditPanel.NATIVE_TOOLBAR_BUTTON);
+        ToolbarConfig nativeConfig = new ToolbarConfig(java.util.Arrays.asList(first, edit), 7);
+        ToolbarConfig injected = (ToolbarConfig) TextEditPanel.injectToolbarConfig(nativeConfig);
+        assertEquals(7, injected.b);
+        assertSame(edit, injected.a.get(0));
+        assertSame(first, nativeConfig.a.get(0));
+        assertSame(injected, TextEditPanel.injectToolbarConfig(injected));
+        TextEditPanel.onToolbarReordered(java.util.Arrays.asList(first.a, edit.a));
+        assertSame(nativeConfig, TextEditPanel.injectToolbarConfig(nativeConfig));
+        TextEditPanel.onToolbarButtonVisibilityChanged(edit.a, false);
+        ToolbarConfig hidden = (ToolbarConfig) TextEditPanel.injectToolbarConfig(nativeConfig);
+        assertSame(first, hidden.a.get(0));
+        assertFalse(hidden.a.get(1).c);
+        assertSame(hidden, TextEditPanel.injectToolbarConfig(hidden));
+        TextEditPanel.onToolbarButtonVisibilityChanged(edit.a, true);
+        ToolbarConfig restored = (ToolbarConfig) TextEditPanel.injectToolbarConfig(hidden);
+        assertTrue(restored.a.get(1).c);
+        assertEquals(edit.d, restored.a.get(1).d);
+        assertSame(restored, TextEditPanel.injectToolbarConfig(restored));
+    }
+
+    private static final class ObservedView extends View {
+        int layouts;
+        int attaches;
+        int paramsWrites;
+        int frontCalls;
+
+        ObservedView(Context context) { super(context); }
+
+        @Override public void addOnLayoutChangeListener(OnLayoutChangeListener listener) {
+            super.addOnLayoutChangeListener(listener);
+            layouts++;
+        }
+        @Override public void removeOnLayoutChangeListener(OnLayoutChangeListener listener) {
+            super.removeOnLayoutChangeListener(listener);
+            layouts--;
+        }
+        @Override public void addOnAttachStateChangeListener(OnAttachStateChangeListener listener) {
+            super.addOnAttachStateChangeListener(listener);
+            attaches++;
+        }
+        @Override public void removeOnAttachStateChangeListener(OnAttachStateChangeListener listener) {
+            super.removeOnAttachStateChangeListener(listener);
+            attaches--;
+        }
+        @Override public void setLayoutParams(ViewGroup.LayoutParams params) {
+            super.setLayoutParams(params);
+            paramsWrites++;
+        }
+        @Override public void bringToFront() {
+            super.bringToFront();
+            frontCalls++;
+        }
+    }
+
+    private static Field panelField(String name) throws Exception {
+        Field field = TextEditPanel.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    @Test
+    public void idleToolbarSwitchesListenersAndSkipsUnchangedLayoutWrites() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        ObservedView first = new ObservedView(activity);
+        ObservedView second = new ObservedView(activity);
+        TextEditPanel.onIdleToolbarRefreshed(first);
+        Object reference = panelField("lastIdleToolbar").get(null);
+        TextEditPanel.onIdleToolbarRefreshed(first);
+        assertSame(reference, panelField("lastIdleToolbar").get(null));
+        TextEditPanel.onIdleToolbarRefreshed(second);
+        TextEditPanel.onIdleToolbarRefreshed(first);
+        assertEquals(1, first.layouts);
+        assertEquals(1, first.attaches);
+        assertEquals(0, second.layouts);
+        assertEquals(0, second.attaches);
+
+        RelativeLayout parent = new RelativeLayout(activity);
+        ObservedView panel = new ObservedView(activity);
+        ObservedView indicator = new ObservedView(activity);
+        parent.addView(panel);
+        parent.addView(indicator);
+        measureExact(parent, 900, 600);
+        first.layout(0, 0, 900, 80);
+        panelField("lastOverlay").set(null, new WeakReference<>(panel));
+        panelField("lastIndicator").set(null, new WeakReference<>(indicator));
+        panelField("lastToolbarHost").set(null, new WeakReference<>(first));
+        try {
+            TextEditPanel.onIdleToolbarRefreshed(first);
+            assertEquals(520, panel.getLayoutParams().height);
+            panel.paramsWrites = indicator.paramsWrites = indicator.frontCalls = 0;
+            TextEditPanel.onIdleToolbarRefreshed(first);
+            assertEquals(0, panel.paramsWrites);
+            assertEquals(0, indicator.paramsWrites);
+            assertEquals(0, indicator.frontCalls);
+            first.layout(0, 0, 900, 100);
+            assertEquals(500, panel.getLayoutParams().height);
+            assertEquals(1, panel.paramsWrites);
+            assertEquals(1, indicator.paramsWrites);
+        } finally {
+            TextEditPanel.closeNow();
+        }
+    }
+
+    @Test
+    public void toolbarIconIsReusedAcrossNativeRefreshes() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        ImageView icon = new ImageView(activity);
+        TextEditPanel.applyToolbarIcon(icon, TextEditPanel.NATIVE_TOOLBAR_BUTTON);
+        Drawable first = icon.getDrawable();
+        Object reference = panelField("lastIconButton").get(null);
+        assertNotNull(first);
+        TextEditPanel.applyToolbarIcon(icon, TextEditPanel.NATIVE_TOOLBAR_BUTTON);
+        assertSame(reference, panelField("lastIconButton").get(null));
+        assertSame("toolbar refresh must not replace the drawable and flash the icon",
+                first, icon.getDrawable());
+    }
+
+    @Test
+    public void cursorMovementUsesSelectionAndDoesNothingInEmptyEditor() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        android.content.res.Configuration cfg = new android.content.res.Configuration(
+                activity.getResources().getConfiguration());
+        cfg.densityDpi = 480;
+        activity.getResources().updateConfiguration(cfg, activity.getResources().getDisplayMetrics());
+
+        final ExtractedText editor = new ExtractedText();
+        editor.text = "ab\ncd";
+        editor.selectionStart = 1;
+        editor.selectionEnd = 1;
+        final int[] selectionWrites = new int[1];
+        final int[] keyEvents = new int[1];
+        InputConnection connection = new BaseInputConnection(
+                activity.getWindow().getDecorView(), true) {
+            @Override
+            public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
+                return editor;
+            }
+
+            @Override
+            public boolean setSelection(int start, int end) {
+                editor.selectionStart = start;
+                editor.selectionEnd = end;
+                selectionWrites[0]++;
+                return true;
+            }
+
+            @Override
+            public boolean sendKeyEvent(KeyEvent event) {
+                keyEvents[0]++;
+                return false;
+            }
+        };
+        Object previous = installFakeService(connection);
+        try {
+            View panel = buildPortrait(activity, 1080, 650);
+            tap(findByDesc(panel, "向右移动"));
+            assertEquals(2, editor.selectionEnd);
+            tap(findByDesc(panel, "向下移动"));
+            assertEquals(5, editor.selectionEnd);
+            tap(findByDesc(panel, "向左移动"));
+            assertEquals(4, editor.selectionEnd);
+            tap(findByDesc(panel, "向上移动"));
+            assertEquals(1, editor.selectionEnd);
+            findTextCell(panel, "结尾").performClick();
+            assertEquals(2, editor.selectionEnd);
+            tap(findByDesc(panel, "向下移动"));
+            tap(findByDesc(panel, "向右移动"));
+            assertEquals(5, editor.selectionEnd);
+            tap(findByDesc(panel, "向左移动"));
+            assertEquals(4, editor.selectionEnd);
+            findTextCell(panel, "开头").performClick();
+            assertEquals(3, editor.selectionEnd);
+            assertEquals("cursor movement must not send D-pad keys to the host UI",
+                    0, keyEvents[0]);
+
+            editor.text = "";
+            editor.selectionStart = 0;
+            editor.selectionEnd = 0;
+            selectionWrites[0] = 0;
+            for (String desc : new String[]{"向左移动", "向右移动", "向上移动", "向下移动"}) {
+                tap(findByDesc(panel, desc));
+            }
+            findTextCell(panel, "开头").performClick();
+            findTextCell(panel, "结尾").performClick();
+            assertEquals("empty editor must not change selection", 0, selectionWrites[0]);
+            assertEquals("empty editor must not leak focus-navigation keys", 0, keyEvents[0]);
+        } finally {
+            fakeService = previous;
+        }
+    }
+
+    @Test
+    public void directionPadUsesAbsoluteWritesAndKeepsAnchorAcrossWindows() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        ExtractedText editor = new ExtractedText();
+        editor.text = "abcdef";
+        editor.startOffset = 100;
+        editor.selectionStart = editor.selectionEnd = 3;
+        int[] writes = new int[3];
+        InputConnection connection = new BaseInputConnection(activity.getWindow().getDecorView(), true) {
+            @Override public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
+                return editor;
+            }
+            @Override public boolean setSelection(int start, int end) {
+                writes[0] = start;
+                writes[1] = end;
+                writes[2]++;
+                return true;
+            }
+        };
+        Object previous = installFakeService(connection);
+        try {
+            View panel = buildPortrait(activity, 1080, 650);
+            tap(findByDesc(panel, "向右移动"));
+            assertEquals(104, writes[0]);
+            assertEquals(104, writes[1]);
+            editor.selectionStart = editor.selectionEnd = 104;
+            View select = findByDesc(panel, "选择模式");
+            select.performClick();
+            tap(findByDesc(panel, "向左移动"));
+            assertEquals(104, writes[0]);
+            assertEquals(103, writes[1]);
+            editor.startOffset = 101;
+            editor.text = "bcdefg";
+            editor.selectionStart = 2;
+            editor.selectionEnd = 3;
+            tap(findByDesc(panel, "向左移动"));
+            assertEquals(104, writes[0]);
+            assertEquals(102, writes[1]);
+            select.performClick();
+            editor.selectionStart = editor.selectionEnd = -1;
+            tap(findByDesc(panel, "向右移动"));
+            assertEquals(3, writes[2]);
+        } finally {
+            fakeService = previous;
+        }
+    }
+
+    private static Object installFakeService(InputConnection connection) throws Exception {
+        Class<?> serviceClass = Class.forName("com.bytedance.android.doubaoime.ImeService");
+        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+        Field unsafeField = unsafeClass.getDeclaredField("theUnsafe");
+        unsafeField.setAccessible(true);
+        Object unsafe = unsafeField.get(null);
+        Object previous = fakeService;
+        Object instance = unsafeClass.getMethod("allocateInstance", Class.class)
+                .invoke(unsafe, serviceClass);
+        Field icField = InputMethodService.class.getDeclaredField("mInputConnection");
+        icField.setAccessible(true);
+        icField.set(instance, connection);
+        fakeService = instance;
+        return previous;
+    }
+
+    private static void tap(View view) {
+        view.dispatchTouchEvent(MotionEvent.obtain(0, 10, MotionEvent.ACTION_DOWN, 10, 10, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(0, 20, MotionEvent.ACTION_UP, 10, 10, 0));
+        Robolectric.getForegroundThreadScheduler().advanceBy(0);
     }
 
     private static View buildPortrait(Activity activity, int width, int height) throws Exception {

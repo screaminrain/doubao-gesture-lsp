@@ -10,9 +10,9 @@ import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.content.res.Configuration;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
-import android.util.AttributeSet;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.LayoutInflater;
@@ -60,36 +60,27 @@ public final class RuntimeBootstrap {
     private static volatile ClassLoader swipeLoader;
     private static volatile Context appContext;
     private static Class<?> swipeManagerClass;
-    private static Class<?> lshookClass;
     private static Class<?> themeManagerClass;
-    private static Class<?> functionManagerClass;
-    private static Class<?> settingsUiClass;
     private static Class<?> keyboardViewClass;
     private static Class<?> aboutFragmentClass;
-    private static Class<?> settingsActivityClass;
-    private static Class<?> inputViewRootClass;
-    private static Class<?> customToolbarClass;
 
     private static Method mHandleSwipe;
-    private static Method mGetConfigValue;
-    private static Method mPlayTouchEffect;
-    private static Method mOnKeyDown;
+    private static Method mExecuteSwipe;
+    private static Method mMoveStep;
+    private static Method mResetDrag, mDragTo;
+    private static Method mHostKeyAt;
+    private static boolean triedHostKeyAt;
     private static Method mDrawSwipeLabel;
     private static Method mCreateSettingsUi;
     private static Method mClearSettingsRefs;
-    private static Method mToolbarAttach;
-    private static Method mToolbarRebuild;
     private static Method mOnTouchEvent;
     private static Method mInvokeOriginalMethod;
     private static Method mReplayHostPinyinTouch;
-    private static Field mThemeKeyRectsField;
     private static Map<String, Rect> mThemeKeyRects;
     private static Field mPaintField;
 
     private static final Map<View, TouchState> TOUCH_STATES = new WeakHashMap<>();
     private static final Map<Activity, Boolean> SETTINGS_ACTIVITIES = new WeakHashMap<>();
-    private static final java.util.Set<Integer> LOGGED_SYMBOLS =
-            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
     private static final ThreadLocal<Boolean> DRAWING_LABEL = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     private RuntimeBootstrap() {
@@ -138,10 +129,8 @@ public final class RuntimeBootstrap {
             // prevent the About entry or keyboard hooks from being installed.
             try { installDrawCapture(); } catch (Throwable e) { Bridge.logError("install draw capture", e); }
             try { installTouchHook(); } catch (Throwable e) { Bridge.logError("install touch hook", e); }
-            try { installSidebarHooks(); } catch (Throwable e) { Bridge.logError("install sidebar hooks", e); }
+            try { installPasteLifecycle(); } catch (Throwable e) { Bridge.logError("paste lifecycle", e); }
             try { installTextEditPanelHooks(); } catch (Throwable e) { Bridge.logError("install text edit hooks", e); }
-            // 2.1.8: custom key sounds were removed from the settings UI and
-            // their playback hook is no longer installed.
             try { installClipboardAutoCloseHook(); } catch (Throwable e) { Bridge.logError("install clipboard auto-close hook", e); }
             try { installClipboardMoveToTopHook(); } catch (Throwable e) { Bridge.logError("install clipboard move-to-top hook", e); }
             try { installCommonPhraseRowCloseHook(); } catch (Throwable e) { Bridge.logError("install common phrase row close hook", e); }
@@ -155,7 +144,9 @@ public final class RuntimeBootstrap {
             }
             try { installSettingsHooks(); } catch (Throwable e) { Bridge.logError("install settings hooks", e); }
             try { installAboutEntry(); } catch (Throwable e) { Bridge.logError("install about entry", e); }
-            try { installOpenSettingsRedirect(); } catch (Throwable e) { Bridge.logError("install settings redirect", e); }
+            if (mExecuteSwipe == null) {
+                try { installOpenSettingsRedirect(); } catch (Throwable e) { Bridge.logError("install settings redirect", e); }
+            }
             // The original donor installed ~100 reflective hooks.  The hot
             // label/symbol paths are now implemented directly above, so no
             // donor hook graph is registered in the keyboard process.
@@ -172,10 +163,12 @@ public final class RuntimeBootstrap {
     }
 
     private static boolean isMainProcess(Context context) {
-        try {
-            String name = Application.getProcessName();
-            if (name != null) return TARGET_PACKAGE.equals(name);
-        } catch (Throwable ignored) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                String name = Application.getProcessName();
+                if (name != null) return TARGET_PACKAGE.equals(name);
+            } catch (Throwable ignored) {
+            }
         }
         try {
             Class<?> at = Class.forName("android.app.ActivityThread");
@@ -272,43 +265,27 @@ public final class RuntimeBootstrap {
             Bridge.logError("remap host resource ids", e);
         }
         swipeManagerClass = Class.forName("swipe.SwipeManager", true, swipeLoader);
-        lshookClass = Class.forName("swipe.LSHook", true, swipeLoader);
-        themeManagerClass = Class.forName("swipe.ThemeManager", true, swipeLoader);
-        functionManagerClass = Class.forName("swipe.FunctionManager", true, swipeLoader);
-        settingsUiClass = Class.forName("swipe.SwipeSettingsUI", true, swipeLoader);
         keyboardViewClass = Class.forName("com.bytedance.android.input.keyboard.KeyboardView",
                 true, targetLoader);
-        aboutFragmentClass = Class.forName("com.bytedance.android.input.fragment.settings.AboutFragment",
-                true, targetLoader);
-        settingsActivityClass = Class.forName(SETTINGS_ACTIVITY, true, targetLoader);
-        inputViewRootClass = Class.forName(
-                "com.bytedance.android.input.keyboard.areacontrol.InputViewRoot", true, targetLoader);
-        customToolbarClass = Class.forName("swipe.CustomToolbar", true, swipeLoader);
-
-        mHandleSwipe = swipeManagerClass.getMethod("handleSwipe", int.class, int.class, int.class);
-        mGetConfigValue = swipeManagerClass.getMethod("getConfigValue", String.class);
-        mPlayTouchEffect = themeManagerClass.getMethod("playTouchEffect", View.class, int.class, int.class);
-        mDrawSwipeLabel = themeManagerClass.getMethod("drawSwipeLabel", keyboardViewClass,
-                String.class, Rect.class);
-        Class<?> jelly = Class.forName("swipe.JellyHelper", true, swipeLoader);
-        mOnKeyDown = jelly.getMethod("onKeyDown", View.class, int.class, int.class);
-        mCreateSettingsUi = settingsUiClass.getMethod("createSettingsUI", Activity.class);
-        mClearSettingsRefs = settingsUiClass.getMethod("clearStaticRefs");
-        mThemeKeyRectsField = themeManagerClass.getField("sKeyRects");
-        Object keyMapObject = mThemeKeyRectsField.get(null);
-        if (keyMapObject instanceof Map) {
-            @SuppressWarnings("unchecked")
-            Map<String, Rect> keyMap = (Map<String, Rect>) keyMapObject;
-            mThemeKeyRects = keyMap;
+        // Java runtime handles confirmed swipes only. Legacy dex still expects DOWN/MOVE/UP.
+        try {
+            mExecuteSwipe = swipeManagerClass.getMethod("executeConfirmedSwipe", int.class);
+        } catch (NoSuchMethodException legacy) {
+            mHandleSwipe = swipeManagerClass.getMethod("handleSwipe", int.class, int.class, int.class);
+            swipeManagerClass.getMethod("loadConfigToMemory").invoke(null);
         }
         try {
-            mPaintField = keyboardViewClass.getField("mPaint");
-        } catch (Throwable ignored) {
-        }
-        mToolbarAttach = customToolbarClass.getMethod("attach", inputViewRootClass);
-        mToolbarRebuild = customToolbarClass.getMethod("rebuild", inputViewRootClass);
-        // Touch static initializer also loads defaults and populates the native cache.
-        swipeManagerClass.getMethod("loadConfigToMemory").invoke(null);
+            themeManagerClass = Class.forName("swipe.ThemeManager", true, swipeLoader);
+            Object rects = themeManagerClass.getField("sKeyRects").get(null);
+            if (rects instanceof Map) {
+                @SuppressWarnings("unchecked") Map<String, Rect> keyMap = (Map<String, Rect>) rects;
+                mThemeKeyRects = keyMap;
+            }
+            mDrawSwipeLabel = themeManagerClass.getMethod("drawSwipeLabel", keyboardViewClass,
+                    String.class, Rect.class);
+        } catch (Throwable e) { Bridge.logError("resolve label renderer", e); }
+        try { mPaintField = keyboardViewClass.getField("mPaint"); }
+        catch (Throwable ignored) { }
     }
 
     // ---------------------------------------------------------------------
@@ -351,10 +328,12 @@ public final class RuntimeBootstrap {
     private static void drawLabelsAfterPublicDraw(XC_MethodHook.MethodHookParam param) {
         if (Boolean.TRUE.equals(DRAWING_LABEL.get())) return;
         if (!(param.thisObject instanceof View) || param.args == null || param.args.length < 9) return;
-        if (!"true".equals(Bridge.getConfig("show_swipe_label"))) return;
+        if (mDrawSwipeLabel == null || !Bridge.keyboardConfig().labels) return;
         Object text = param.args[0];
         Object rect = param.args[8];
         if (!(text instanceof String) || !(rect instanceof Rect)) return;
+        PerformanceDiagnostics.Session session = PerformanceDiagnostics.active;
+        long startNs = session == null ? 0 : System.nanoTime();
         DRAWING_LABEL.set(Boolean.TRUE);
         try {
             mDrawSwipeLabel.invoke(null, param.thisObject, (String) text, (Rect) rect);
@@ -362,6 +341,7 @@ public final class RuntimeBootstrap {
             Bridge.logError("drawSwipeLabel", unwrap(error));
         } finally {
             DRAWING_LABEL.set(Boolean.FALSE);
+            if (session != null) session.label(System.nanoTime() - startNs);
         }
     }
 
@@ -375,27 +355,28 @@ public final class RuntimeBootstrap {
             Object text = param.args[0];
             Object rect = param.args[rectIndex];
             if (!(text instanceof String) || !(rect instanceof Rect)) return;
+            PerformanceDiagnostics.Session session = PerformanceDiagnostics.active;
+            if (session != null) session.draw();
             int kbdType = Bridge.currentKbdType();
             String caption = (String) text;
+            String trimmed = caption.trim();
             Rect captionRect = (Rect) rect;
-            // A board switch rebuilds the keyboard, but the first redraw can
-            // still happen inside currentKbdType()'s 150 ms cache window and
-            // therefore use the previous board's type.  That made the draw
-            // hook classify the new board's main captions as secondary text
-            // and skip the swipe-symbol rewrite, leaving the host's default
-            // ficon labels on screen while the gesture already committed the
-            // configured symbol.  Re-read the native type as soon as a key
-            // sized caption does not belong to the cached board.
-            if (isKeySized(view, captionRect)
-                    && !KeyMap.isMainCaption(kbdType, caption)
-                    && plausibleMainCaption(caption)
-                    && !boardOwnsCaption(kbdType, caption)) {
-                int fresh = Bridge.refreshKbdType();
-                if (KeyMap.isMainCaption(fresh, caption)) kbdType = fresh;
+            int code = KeyMap.keycodeForText(trimmed);
+            boolean main = KeyMap.isMainKey(kbdType, code, trimmed.length());
+            // A switch may precede cache expiry. Probe once for each unexpected
+            // family (letter, group or digit) within this view's drawing pass.
+            if (!main && code != 0 && isKeySized(view, captionRect)
+                    && !(KeyMap.isNumberBoard(kbdType) && trimmed.length() == 1 && code <= '9')) {
+                int family = trimmed.length() > 1 ? 1 : code >= 'A' ? 2 : 4;
+                int fresh = Bridge.checkDrawBoard(view, kbdType, family);
+                if (fresh >= 0) {
+                    kbdType = fresh;
+                    main = KeyMap.isMainKey(fresh, code, trimmed.length());
+                }
             }
             if (!KeyMap.isSupportedBoard(kbdType)) return;
-            if (KeyMap.isMainCaption(kbdType, caption)) {
-                KeyMap.record(kbdType, caption, (Rect) rect, view.getWidth(), view.getHeight());
+            if (main) {
+                KeyMap.recordMain(kbdType, trimmed, code, captionRect, view.getWidth(), view.getHeight());
                 return;
             }
             if (privateOverload) {
@@ -411,35 +392,6 @@ public final class RuntimeBootstrap {
         return height <= 0 || rect.height() >= height * 0.09f;
     }
 
-    private static boolean plausibleMainCaption(String caption) {
-        String text = KeyMap.normalizeCaption(caption);
-        if (text.isEmpty()) return false;
-        if (text.length() == 1) {
-            char c = text.charAt(0);
-            return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-        }
-        int code = KeyMap.keycodeForText(text);
-        return code >= 49 && code <= 57;
-    }
-
-    private static boolean boardOwnsCaption(int kbdType, String caption) {
-        if (!KeyMap.isNumberBoard(kbdType)) return false;
-        String text = KeyMap.normalizeCaption(caption);
-        return text.length() == 1 && text.charAt(0) >= '0' && text.charAt(0) <= '9';
-    }
-
-    private static boolean configured(String value) {
-        return value != null && !value.isEmpty() && !"none".equals(value);
-    }
-
-    private static int configInt(String key, int fallback) {
-        try {
-            return Integer.parseInt(config(key));
-        } catch (Throwable ignored) {
-            return fallback;
-        }
-    }
-
     /**
      * The donor's native libdbi first rewrote the small secondary key caption
      * to swipe_symbol_<key>.  Its Java prepareSwipeSymbol() then only adjusted
@@ -449,18 +401,11 @@ public final class RuntimeBootstrap {
      */
     private static void replaceSwipeSymbol(View view, int kbdType, String original, Rect rect,
                                            XC_MethodHook.MethodHookParam param) {
-        if (!Bridge.hasSwipeSymbols()) return;
-        int owner = KeyMap.ownerAt(kbdType, rect.centerX(), rect.centerY());
-        if (owner == 0) return;
-        Rect ownerRect = KeyMap.ownerRectAt(kbdType, rect.centerX(), rect.centerY());
-        if (ownerRect == null) return;
-        // Never rewrite the primary key caption itself.  Use the same caption
-        // rule as KeyMap: on the 9-key board the primary caption is the letter
-        // group ("ABC"...), while the small upper badge is the digit "2"...
-        // Its numeric code happens to equal the group keycode (50), so the old
-        // keycode comparison wrongly treated the badge as the main caption and
-        // left 9-key up-swipe symbols un-rendered.
-        if (KeyMap.isMainCaption(kbdType, original)) return;
+        KeyboardConfig config = Bridge.keyboardConfig();
+        if (!config.symbols) return;
+        KeyMap.Entry entry = KeyMap.nearestEntry(kbdType, rect.centerX(), rect.centerY());
+        if (entry == null) return;
+        Rect ownerRect = entry.rect;
         // Swipe labels are drawn from the lower third of the main caption's
         // rectangle by ThemeManager.drawSwipeLabel().  Only rewrite the small
         // upper secondary glyph; otherwise a configured up-swipe symbol would
@@ -469,44 +414,24 @@ public final class RuntimeBootstrap {
         long ownerArea = (long) ownerRect.width() * ownerRect.height();
         if (ownerArea > 0 && rectArea * 100L > ownerArea * 90L) return;
         if (rect.centerY() > ownerRect.top + ownerRect.height() * 0.66f) return;
-        String symbol = config("swipe_symbol_" + owner);
-        String display = config("swipe_symbol_display_" + owner);
-        boolean hasSymbol = configured(symbol);
-        boolean hasDisplay = configured(display);
-        if (!hasSymbol && !hasDisplay) return;
-        String replacement = hasDisplay ? display : symbol;
-        if (replacement.equals(original)) return;
-        if (LOGGED_SYMBOLS.add(owner)) {
-            Bridge.log("swipe symbol caption " + original + " -> " + replacement
-                    + " key=" + owner + " rect=" + rect.toShortString()
-                    + " ownerRect=" + ownerRect.toShortString());
-        }
-
-        param.args[0] = replacement;
-        Rect destination = new Rect(rect);
-        int ox = configInt("swipe_symbol_offset_x_" + owner, 0);
-        int oy = configInt("swipe_symbol_offset_y_" + owner, 0);
-        if (ox != 0 || oy != 0) {
-            destination.offset(ox, oy);
+        KeyboardConfig.Key style = config.key(entry.code);
+        if (style.display.isEmpty() || style.display.equals(original)) return;
+        param.args[0] = style.display;
+        if (style.offsetX != 0 || style.offsetY != 0) {
+            Rect destination = new Rect(rect);
+            destination.offset(style.offsetX, style.offsetY);
             param.args[7] = destination;
         }
-        int size = configInt("swipe_symbol_size_" + owner, 0);
-        if (size <= 0) size = configInt("swipe_symbol_size", 0);
-        if (size > 0) param.args[2] = size;
-
+        if (style.size > 0) param.args[2] = style.size;
+        if (mPaintField == null) return;
         boolean dark = (view.getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        String colorKey = (dark ? "swipe_symbol_color_dark_" : "swipe_symbol_color_light_") + owner;
-        String colorValue = config(colorKey);
-        if (!configured(colorValue)) {
-            colorValue = config(dark ? "swipe_symbol_color_dark" : "swipe_symbol_color_light");
-        }
-        if (configured(colorValue) && mPaintField != null) {
+        Integer color = style.color(dark);
+        if (color != null) {
             try {
                 Object paint = mPaintField.get(view);
-                int color = Color.parseColor(colorValue);
-                if (paint != null) paint.getClass().getMethod("setColor", int.class).invoke(paint, color);
-            } catch (Throwable ignored) {
+                if (paint instanceof android.graphics.Paint) ((android.graphics.Paint) paint).setColor(color);
+            } catch (IllegalAccessException ignored) {
             }
         }
     }
@@ -539,11 +464,27 @@ public final class RuntimeBootstrap {
                 try {
                     if (param.thisObject instanceof View && param.args != null
                             && param.args.length > 0 && param.args[0] instanceof MotionEvent) {
-                        onKeyboardTouch((View) param.thisObject, (MotionEvent) param.args[0], param);
+                        MotionEvent event = (MotionEvent) param.args[0];
+                        PerformanceDiagnostics.Session session = PerformanceDiagnostics.active;
+                        if (session == null) {
+                            onKeyboardTouch((View) param.thisObject, event, param);
+                        } else {
+                            boolean pointer = event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN;
+                            long startNs = System.nanoTime();
+                            try {
+                                onKeyboardTouch((View) param.thisObject, event, param);
+                            } finally {
+                                session.touch(System.nanoTime() - startNs, pointer);
+                            }
+                        }
                     }
                 } catch (Throwable error) {
                     Bridge.logError("touch hook", error);
                 }
+            }
+
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                recycleReplacement(param);
             }
         });
         Bridge.log("keyboard touch hook installed");
@@ -559,6 +500,37 @@ public final class RuntimeBootstrap {
                                         XC_MethodHook.MethodHookParam param) {
         TouchState state = touchState(view);
         int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_POINTER_DOWN || (state.multiTouch && action != MotionEvent.ACTION_DOWN)) {
+            if (!state.multiTouch) {
+                state.multiTouch = true;
+                // Do not send a stray POINTER_DOWN after cancelling a gesture.
+                if (state.consumed) removeMoveOverlay(state);
+                else if (state.held) {
+                    // Keep the entire stream out of the deferred single-tap queue.
+                    // Its original onTouchEvent may accept DOWN without sending it
+                    // to native, then discard it when POINTER_DOWN arrives.
+                    state.replayMultiTouch = true;
+                    state.multiTouchReplay = state.heldDown == null ? null : mReplayHostPinyinTouch;
+                    param.setResult(Boolean.TRUE);
+                    replayMultiTouchEvent(view, state, state.heldDown);
+                    state.held = false;
+                }
+            }
+            if (state.replayMultiTouch) {
+                param.setResult(Boolean.TRUE);
+                replayMultiTouchEvent(view, state, event);
+            } else if (state.consumed || state.held) {
+                param.setResult(Boolean.TRUE);
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                state.reset();
+                Bridge.resetCurrentKeycode();
+                Bridge.setSwipeInProgress(false);
+                // The other finger may have pressed a layout switch.
+                Bridge.invalidateKbdType();
+            }
+            return;
+        }
         int index = event.getActionIndex();
         float x = event.getX(index);
         float y = event.getY(index);
@@ -566,6 +538,8 @@ public final class RuntimeBootstrap {
         int touchY = Math.round(y);
 
         if (action == MotionEvent.ACTION_DOWN) {
+            if (state.replayMultiTouch) cancelMultiTouchReplay(view, state, state.heldDown);
+            if (state.overlay != null) removeMoveOverlay(state);
             state.reset();
             state.startX = x;
             state.startY = y;
@@ -574,11 +548,13 @@ public final class RuntimeBootstrap {
             // board-changing keys still invalidate the cache on touch up.
             int kbd = Bridge.currentKbdType();
             state.kbdType = kbd;
+            KeyboardConfig config = Bridge.keyboardConfig();
             state.code = KeyMap.isNumberBoard(kbd) ? 0 : KeyMap.lookup(kbd, touchX, touchY);
             if (state.code == 0) state.code = hostKeyAt(touchX, touchY);
             Bridge.setCurrentKeycode(state.code);
-            invokeHandleSwipe(0, touchX, touchY);
-            playDownEffects(view, touchX, touchY);
+            state.key = config.key(state.code);
+            state.config = config;
+            if (mExecuteSwipe == null) invokeHandleSwipe(0, touchX, touchY);
             // "显示在输入框" keeps the active pinyin in the editor as composing text.
             // If the host receives ACTION_DOWN for a swipe-capable key while text is
             // selected, its own touch/input handling rewrites that composing text and
@@ -591,24 +567,21 @@ public final class RuntimeBootstrap {
             }
             return;
         }
-        if (action == MotionEvent.ACTION_POINTER_DOWN) {
-            state.multiTouch = true;
-            if (state.consumed || state.held) param.setResult(Boolean.TRUE);
-            return;
-        }
         if (action == MotionEvent.ACTION_MOVE) {
             if (state.consumed) {
                 if (state.direction == TouchState.DIRECTION_MOVE_CURSOR
                         || state.direction == TouchState.DIRECTION_MOVE_SELECT) {
-                    stepMoveOverlay(state, x, y, view.getResources().getDisplayMetrics().density);
+                    stepMoveOverlay(state, x, y);
                 }
                 param.setResult(Boolean.TRUE);
                 return;
             }
-            if (state.held && !state.multiTouch) {
+            if (state.config == null) return;
+            if (!state.thresholdsReady) state.resolveThresholds(view);
+            if (state.held) {
                 float moveDx = x - state.startX;
                 float moveDy = y - state.startY;
-                float slop = touchSlop(view);
+                float slop = state.slop;
                 if (!isTapGesture(moveDx, moveDy, slop)) {
                     state.movedBeyondSlop = true;
                     float distSq = moveDx * moveDx + moveDy * moveDy;
@@ -619,7 +592,7 @@ public final class RuntimeBootstrap {
                     }
                 }
             }
-            if (state.multiTouch || state.code == 0) {
+            if (state.code == 0) {
                 if (state.held) param.setResult(Boolean.TRUE);
                 return;
             }
@@ -629,37 +602,31 @@ public final class RuntimeBootstrap {
             }
             float dx = x - state.startX;
             float dy = y - state.startY;
-            float absDx = Math.abs(dx);
-            float absDy = Math.abs(dy);
-            String downAction = actionStringForKey(state.code);
-            if (shouldStartMoveDrag(dx, dy, state.upwardLocked,
-                    moveThresholdLr(view), touchSlop(view))
-                    && ("movecursor".equals(downAction) || "moveselect".equals(downAction))) {
-                {
-                    state.consumed = true;
-                    boolean select = "moveselect".equals(downAction);
-                    state.direction = select
-                            ? TouchState.DIRECTION_MOVE_SELECT : TouchState.DIRECTION_MOVE_CURSOR;
-                    state.overlay = createMoveOverlay(view, select);
-                    state.moveLastX = state.startX;
-                    state.moveLastY = state.startY;
-                    stepMoveOverlay(state, x, y, view.getResources().getDisplayMetrics().density);
-                    Bridge.setCurrentKeycode(state.code);
-                    if (state.held) {
-                        param.setResult(Boolean.TRUE);
-                    } else {
-                        replaceWithCancel(param, event);
-                    }
-                    return;
+            String downAction = state.key.action;
+            if (("movecursor".equals(downAction) || "moveselect".equals(downAction))
+                    && shouldStartMoveDrag(dx, dy, state.upwardLocked, state.horizontal, state.slop)) {
+                state.consumed = true;
+                boolean select = "moveselect".equals(downAction);
+                state.direction = select
+                        ? TouchState.DIRECTION_MOVE_SELECT : TouchState.DIRECTION_MOVE_CURSOR;
+                state.overlay = createMoveOverlay(view, select, state.startX, state.startY);
+                state.moveLastX = state.startX;
+                state.moveLastY = state.startY;
+                stepMoveOverlay(state, x, y);
+                Bridge.setCurrentKeycode(state.code);
+                if (state.held) {
+                    param.setResult(Boolean.TRUE);
+                } else {
+                    replaceWithCancel(param, event);
                 }
+                return;
             }
-            float threshold = Math.max(1f, configFloat("swipe_down_threshold", 30f))
-                    * view.getResources().getDisplayMetrics().density;
+            float threshold = state.swipe;
             if (dy > 0 && dy >= threshold) {
                 state.consumed = true;
                 state.direction = TouchState.DIRECTION_DOWN;
                 Bridge.setCurrentKeycode(state.code);
-                invokeHandleSwipe(2, touchX, touchY);
+                if (mExecuteSwipe == null) invokeHandleSwipe(2, touchX, touchY);
                 if (state.held) {
                     // The host never saw DOWN, so there is nothing to cancel there.
                     param.setResult(Boolean.TRUE);
@@ -669,7 +636,7 @@ public final class RuntimeBootstrap {
                 return;
             }
             if (dy < 0 && -dy >= threshold) {
-                String symbol = config("swipe_symbol_" + state.code);
+                String symbol = state.key.symbol;
                 if (!symbol.isEmpty() && !"none".equals(symbol)) {
                     state.consumed = true;
                     state.direction = TouchState.DIRECTION_UP_SYMBOL;
@@ -686,7 +653,7 @@ public final class RuntimeBootstrap {
             // Once a finger moves upward beyond touch slop, lock out direct
             // move-select dragging so later horizontal drift cannot turn an
             // upward swipe into cursor movement / selection extension.
-            if (dy < 0 && -dy > touchSlop(view)) {
+            if (dy < 0 && -dy > state.slop) {
                 state.upwardLocked = true;
             }
             if (state.held) param.setResult(Boolean.TRUE);
@@ -702,7 +669,12 @@ public final class RuntimeBootstrap {
                 state.reset();
                 if (direction == TouchState.DIRECTION_DOWN) {
                     Bridge.setCurrentKeycode(code);
-                    invokeHandleSwipe(1, touchX, touchY);
+                    if (mExecuteSwipe == null) invokeHandleSwipe(1, touchX, touchY);
+                    else {
+                        try { mExecuteSwipe.invoke(null, code); }
+                        catch (Throwable error) { Bridge.logError("execute swipe", unwrap(error)); }
+                        finally { Bridge.resetCurrentKeycode(); }
+                    }
                 } else if (direction == TouchState.DIRECTION_UP_SYMBOL) {
                     // commitText(symbol, 1) natively replaces a selected range.
                     // Clearing native preedit while text is selected can collapse
@@ -717,36 +689,20 @@ public final class RuntimeBootstrap {
                 param.setResult(Boolean.TRUE);
                 return;
             }
-            boolean wasHeld = state.held;
-            boolean wasMultiTouch = state.multiTouch;
-            MotionEvent heldDown = state.heldDown;
-            boolean heldMoved = state.movedBeyondSlop
-                    || !isTapGesture(x - state.startX, y - state.startY, touchSlop(view));
-            float heldFurthestX = state.movedBeyondSlop ? state.furthestX : state.startX;
-            float heldFurthestY = state.movedBeyondSlop ? state.furthestY : state.startY;
-            float heldStartX = state.startX;
-            float heldStartY = state.startY;
-            removeMoveOverlay(state);
-            state.heldDown = null;
-            state.held = false;
-            state.movedBeyondSlop = false;
-            state.furthestDistSq = 0f;
-            state.reset();
-            if (wasHeld && heldDown != null) {
-                // Give the host the gesture it never saw: a tap stays a tap on the
-                // original key, while a swipe (e.g. native up-swipe digit) replays
-                // DOWN + MOVE + UP with the real trajectory so the host's native
-                // engine recognizes the swipe instead of committing a tap letter.
-                // A multi-touch gesture is dropped instead of a single-finger replay.
-                if (!wasMultiTouch) {
-                    replayHeldGesture(view, heldDown, event, heldStartX, heldStartY,
-                            heldMoved ? heldFurthestX : x, heldMoved ? heldFurthestY : y,
-                            heldMoved);
+            if (state.held && state.heldDown != null) {
+                boolean moved = state.movedBeyondSlop || !isTapGesture(x - state.startX, y - state.startY,
+                        state.thresholdsReady ? state.slop : touchSlop(view));
+                try {
+                    replayHeldGesture(view, state.heldDown, event, state.startX, state.startY,
+                            state.movedBeyondSlop ? state.furthestX : x,
+                            state.movedBeyondSlop ? state.furthestY : y, moved);
+                } finally {
+                    state.reset();
+                    param.setResult(Boolean.TRUE);
                 }
-                heldDown.recycle();
-                param.setResult(Boolean.TRUE);
                 return;
             }
+            state.reset();
             // 123 / 返回 and other unmapped keys may switch boards on touch up.
             // A mapped letter key does not, so keep its type cached for the next
             // tap and for the candidate redraw that follows this touch event.
@@ -768,34 +724,70 @@ public final class RuntimeBootstrap {
         }
     }
 
+    private static void replayMultiTouchEvent(View view, TouchState state, MotionEvent event) {
+        Method replay = state.multiTouchReplay;
+        if (replay == null || event == null) return;
+        try {
+            // This public entry calls the host's multi-pointer handler directly.
+            // Preserve pointer IDs, action index, source and original timestamps.
+            replay.invoke(view, event, 0);
+        } catch (Throwable error) {
+            Bridge.logError("replay held multi-touch", unwrap(error));
+            // A throwing call may already have delivered the event. Cancel using
+            // the same entry, then suppress the remainder even if cancellation fails.
+            if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) state.multiTouchReplay = null;
+            else cancelMultiTouchReplay(view, state, event);
+        }
+    }
+
+    private static void cancelMultiTouchReplay(View view, TouchState state, MotionEvent source) {
+        Method replay = state.multiTouchReplay;
+        state.multiTouchReplay = null;
+        if (replay == null || source == null) return;
+        MotionEvent cancel = null;
+        try {
+            cancel = MotionEvent.obtain(source);
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            replay.invoke(view, cancel, 0);
+        } catch (Throwable error) {
+            Bridge.logError("cancel held multi-touch", unwrap(error));
+        } finally {
+            if (cancel != null) cancel.recycle();
+        }
+    }
+
     private static boolean shouldHoldForSelection(TouchState state) {
         if (state.code == 0 || KeyMap.isNumberBoard(state.kbdType)) return false;
         if (mOnTouchEvent == null) return false;
         if (mReplayHostPinyinTouch == null && mInvokeOriginalMethod == null) return false;
-        if (!hasSwipeDownAction(state.code)) return false;
+        if (state.key.action.isEmpty()) return false;
         try {
             // Only "显示在输入框" with an active pinyin preedit can have its
             // selection rewritten by the host's ACTION_DOWN.  Ordinary text
             // selections get real-time DOWN/MOVE/UP so press bubbles and the
             // native up-swipe animation keep working.
-            return shouldHoldDownForEditorState(
-                    Bridge.hasTextSelection(), Bridge.hasComposingPreeditInEditor());
+            return shouldQuerySelection(Bridge.hasComposingPreeditInEditor(), Bridge::hasTextSelection);
         } catch (Throwable error) {
             Bridge.logError("hasTextSelection", error);
             return false;
         }
     }
 
-    static boolean shouldHoldDownForEditorState(boolean hasSelection, boolean hasPreeditInEditor) {
-        return hasSelection && hasPreeditInEditor;
+    static boolean shouldQuerySelection(boolean preedit, java.util.function.BooleanSupplier selected) {
+        // getExtractedText may block on the foreground application's UI thread.
+        return preedit && selected.getAsBoolean();
     }
 
     private static int hostKeyAt(int x, int y) {
         try {
             Object jni = Bridge.keyboardJni();
             if (jni == null) return 0;
-            Method m = jni.getClass().getMethod("hostPinyinKeyAt", int.class, int.class);
-            Object value = m.invoke(jni, x, y);
+            if (!triedHostKeyAt) {
+                triedHostKeyAt = true;
+                mHostKeyAt = jni.getClass().getMethod("hostPinyinKeyAt", int.class, int.class);
+            }
+            if (mHostKeyAt == null) return 0;
+            Object value = mHostKeyAt.invoke(jni, x, y);
             if (value instanceof Integer) {
                 int code = ((Integer) value).intValue();
                 if (code >= 'A' && code <= 'Z') return code;
@@ -806,18 +798,10 @@ public final class RuntimeBootstrap {
         return 0;
     }
 
-    private static String actionStringForKey(int code) {
-        String custom = swipeConfig("swipe_custom_command_" + code);
-        if (configured(custom)) return custom;
-        String action = swipeConfig(String.valueOf(code));
-        return action == null || "none".equals(action) ? "" : action;
-    }
-
-    private static Object createMoveOverlay(View view, boolean select) {
+    private static Object createMoveOverlay(View view, boolean select, float startX, float startY) {
         try {
             // Use FunctionManager's own path so ImeService.P and parent lookup
             // stay consistent, then grab the overlay we just attached.
-            Class<?> fm = functionManagerClass;
             Object inputView = Class.forName("com.bytedance.android.doubaoime.ImeService", true, targetLoader)
                     .getField("P").get(null);
             android.view.ViewGroup parent = null;
@@ -831,6 +815,12 @@ public final class RuntimeBootstrap {
             Object overlay = overlayCls.getConstructor(android.content.Context.class)
                     .newInstance(view.getContext());
             if (select) overlayCls.getField("selectMode").setBoolean(overlay, true);
+            if (mExecuteSwipe != null) {
+                if (mResetDrag == null) mResetDrag = overlayCls.getMethod("LastMoveReset", float.class, float.class);
+                if (mDragTo == null) mDragTo = overlayCls.getMethod("dragTo", float.class, float.class,
+                        float.class, float.class);
+                mResetDrag.invoke(overlay, startX, startY);
+            }
             parent.addView((View) overlay, new android.view.ViewGroup.LayoutParams(-1, view.getHeight()));
             return overlay;
         } catch (Throwable error) {
@@ -839,18 +829,24 @@ public final class RuntimeBootstrap {
         }
     }
 
-    private static void stepMoveOverlay(TouchState state, float x, float y, float density) {
+    private static void stepMoveOverlay(TouchState state, float x, float y) {
         if (state.overlay == null) return;
         try {
-            float thresholdUd = Math.max(1f, configFloat("move_threshold_ud", 25f)) * density;
-            float thresholdLr = Math.max(1f, configFloat("move_threshold_lr", 15f)) * density;
+            float thresholdUd = state.vertical;
+            float thresholdLr = state.horizontal;
+            if (mExecuteSwipe != null) {
+                mDragTo.invoke(state.overlay, x, y, thresholdUd, thresholdLr);
+                return;
+            }
+            // The bundled 1.5.10 overlay only accepts discrete directions.
             float dx = x - state.moveLastX;
             float dy = y - state.moveLastY;
             boolean horizontal = Math.abs(dx) >= Math.abs(dy);
             if (horizontal && Math.abs(dx) < thresholdLr) return;
             if (!horizontal && Math.abs(dy) < thresholdUd) return;
             int dir = horizontal ? (dx > 0 ? 3 : 2) : (dy > 0 ? 1 : 0);
-            state.overlay.getClass().getMethod("MoveSelectStep", int.class).invoke(state.overlay, dir);
+            if (mMoveStep == null) mMoveStep = state.overlay.getClass().getMethod("MoveSelectStep", int.class);
+            mMoveStep.invoke(state.overlay, dir);
             state.moveLastX = x;
             state.moveLastY = y;
         } catch (Throwable error) {
@@ -869,19 +865,6 @@ public final class RuntimeBootstrap {
         } catch (Throwable ignored) {
         }
         state.overlay = null;
-    }
-
-    private static boolean hasSwipeDownAction(int code) {
-        String custom = swipeConfig("swipe_custom_command_" + code);
-        if (configured(custom)) return true;
-        return configured(swipeConfig(String.valueOf(code)));
-    }
-
-    private static String swipeConfig(String key) {
-        // Bridge.putConfig is populated synchronously whenever SwipeManager
-        // saves or reloads a preference; avoid per-MOVE reflection into the
-        // child classloader's SwipeManager here.
-        return config(key);
     }
 
     private static void replayHeldGesture(View view, MotionEvent down, MotionEvent up,
@@ -954,14 +937,6 @@ public final class RuntimeBootstrap {
         return absDx >= absDy && absDx >= Math.max(1f, moveThresholdLrPx);
     }
 
-    private static float moveThresholdLr(View view) {
-        return Math.max(1f, configFloat("move_threshold_lr", 15f)) * density(view);
-    }
-
-    private static float density(View view) {
-        return view.getResources().getDisplayMetrics().density;
-    }
-
     static boolean shouldStopInputBeforeSymbolCommit(boolean hasSelection) {
         return !hasSelection;
     }
@@ -996,31 +971,39 @@ public final class RuntimeBootstrap {
         }
     }
 
+    // Keep ownership local to the hook invocation, including reentrant host calls.
+    private static final ThreadLocal<Replacement> REPLACEMENT = new ThreadLocal<>();
+    private static final class Replacement {
+        final XC_MethodHook.MethodHookParam owner;
+        final MotionEvent source, cancel;
+        final Replacement previous;
+
+        Replacement(XC_MethodHook.MethodHookParam owner, MotionEvent source, MotionEvent cancel) {
+            this.owner = owner;
+            this.source = source;
+            this.cancel = cancel;
+            previous = REPLACEMENT.get();
+        }
+    }
+
+    static void recycleReplacement(XC_MethodHook.MethodHookParam param) {
+        Replacement pending = REPLACEMENT.get();
+        if (pending == null || pending.owner != param) return;
+        REPLACEMENT.set(pending.previous);
+        if (param.args != null && param.args.length > 0 && param.args[0] == pending.cancel) {
+            param.args[0] = pending.source;
+        }
+        pending.cancel.recycle();
+    }
+
     private static void replaceWithCancel(XC_MethodHook.MethodHookParam param, MotionEvent source) {
         try {
             MotionEvent cancel = MotionEvent.obtain(source);
             cancel.setAction(MotionEvent.ACTION_CANCEL);
+            REPLACEMENT.set(new Replacement(param, source, cancel));
             param.args[0] = cancel;
         } catch (Throwable error) {
             Bridge.logError("create cancel event", error);
-        }
-    }
-
-    private static void playDownEffects(View view, int x, int y) {
-        if ("true".equals(Bridge.getConfig("touch_effect_enabled"))
-                || "true".equals(Bridge.getConfig("key_effect_glow"))) {
-            try {
-                if (mPlayTouchEffect != null) mPlayTouchEffect.invoke(null, view, x, y);
-            } catch (Throwable error) {
-                Bridge.logError("playTouchEffect", unwrap(error));
-            }
-        }
-        if ("true".equals(Bridge.getConfig("key_jelly_enabled"))) {
-            try {
-                if (mOnKeyDown != null) mOnKeyDown.invoke(null, view, x, y);
-            } catch (Throwable error) {
-                Bridge.logError("JellyHelper.onKeyDown", unwrap(error));
-            }
         }
     }
 
@@ -1029,20 +1012,6 @@ public final class RuntimeBootstrap {
             if (mHandleSwipe != null) mHandleSwipe.invoke(null, action, x, y);
         } catch (Throwable error) {
             Bridge.logError("SwipeManager.handleSwipe action=" + action, unwrap(error));
-        }
-    }
-
-    private static String config(String key) {
-        // SwipeManager pushes every preference through NativeManager
-        // .setConfigCache -> Bridge.putConfig, including later saves.
-        return Bridge.getConfig(key);
-    }
-
-    private static float configFloat(String key, float fallback) {
-        try {
-            return Float.parseFloat(config(key));
-        } catch (Throwable error) {
-            return fallback;
         }
     }
 
@@ -1062,6 +1031,8 @@ public final class RuntimeBootstrap {
         int direction;
         String symbol = "";
         boolean multiTouch;
+        boolean replayMultiTouch;
+        Method multiTouchReplay;
         boolean consumed;
         boolean held;
         boolean movedBeyondSlop;
@@ -1071,7 +1042,24 @@ public final class RuntimeBootstrap {
         float furthestY;
         MotionEvent heldDown;
 
+        KeyboardConfig config;
+        KeyboardConfig.Key key;
+        float horizontal, vertical, swipe, slop;
+        boolean thresholdsReady;
+
+        void resolveThresholds(View view) {
+            float density = view.getResources().getDisplayMetrics().density;
+            horizontal = config.horizontalDp * density;
+            vertical = config.verticalDp * density;
+            swipe = config.swipeDp * density;
+            slop = touchSlop(view);
+            thresholdsReady = true;
+        }
+
         void reset() {
+            config = null;
+            key = null;
+            thresholdsReady = false;
             startX = 0f;
             startY = 0f;
             moveLastX = 0f;
@@ -1081,6 +1069,8 @@ public final class RuntimeBootstrap {
             direction = DIRECTION_NONE;
             symbol = "";
             multiTouch = false;
+            replayMultiTouch = false;
+            multiTouchReplay = null;
             consumed = false;
             held = false;
             movedBeyondSlop = false;
@@ -1098,37 +1088,6 @@ public final class RuntimeBootstrap {
         }
     }
 
-    // ---------------------------------------------------------------------
-    // Enhanced sidebar and custom key sounds (pure-Java donor features)
-    // ---------------------------------------------------------------------
-    private static void installSidebarHooks() throws Exception {
-        Constructor<?> ctor = inputViewRootClass.getDeclaredConstructor(Context.class, AttributeSet.class);
-        XposedBridge.hookMethod(ctor, new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                if (param.thisObject == null) return;
-                try {
-                    mToolbarAttach.invoke(null, param.thisObject);
-                } catch (Throwable error) {
-                    Bridge.logError("CustomToolbar.attach", unwrap(error));
-                }
-            }
-        });
-        Method addKeyboard = inputViewRootClass.getDeclaredMethod("e", keyboardViewClass, keyboardViewClass);
-        XposedBridge.hookMethod(addKeyboard, new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                if (param.thisObject == null) return;
-                try {
-                    mToolbarRebuild.invoke(null, param.thisObject);
-                } catch (Throwable error) {
-                    Bridge.logError("CustomToolbar.rebuild", unwrap(error));
-                }
-            }
-        });
-        Bridge.log("sidebar hooks installed");
-    }
-
     private static Method mTextEditIdleRefreshed;
     private static Method mTextEditCloseNow;
     private static Method mTextEditInjectConfig;
@@ -1143,6 +1102,23 @@ public final class RuntimeBootstrap {
     private static Method mTextEditGridIcon;
     private static Method mTextEditReordered;
     private static Method mTextEditVisibility;
+
+    private static void installPasteLifecycle() throws Exception {
+        if (mExecuteSwipe == null) return;
+        Method clear = Class.forName("swipe.FunctionManager", true, swipeLoader).getMethod("clearPasteUndo");
+        Class<?> ime = Class.forName("com.bytedance.android.doubaoime.ImeService", false, targetLoader);
+        XC_MethodHook reset = new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                try { clear.invoke(null); }
+                catch (Throwable error) { Bridge.logError("reset paste undo", unwrap(error)); }
+            }
+        };
+        XposedBridge.hookMethod(ime.getMethod("onStartInput", android.view.inputmethod.EditorInfo.class,
+                boolean.class), reset);
+        XposedBridge.hookMethod(ime.getMethod("onFinishInput"), reset);
+        XposedBridge.hookMethod(ime.getMethod("onFinishInputView", boolean.class), reset);
+        XposedBridge.hookMethod(ime.getMethod("onWindowHidden"), reset);
+    }
 
     private static void installTextEditPanelHooks() throws Exception {
         if (!"swipe.dex".equals(runtimeAssetName(appContext))) {
@@ -1495,18 +1471,8 @@ public final class RuntimeBootstrap {
         } catch (Throwable error) {
             Bridge.logError("text edit toolbar inject", unwrap(error));
         }
-        if (idleView instanceof View) {
-            final View view = (View) idleView;
-            view.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        if (mTextEditIdleRefreshed != null) mTextEditIdleRefreshed.invoke(null, view);
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }, 80L);
-        }
+        // onIdleToolbarRefreshed already registers attach and layout listeners.
+        // Don't enqueue another reflection call 80 ms after every candidate refresh.
     }
 
     private static void closeTextEditPanel() {
@@ -2048,6 +2014,10 @@ public final class RuntimeBootstrap {
     }
 
     private static void installSettingsHooks() throws Exception {
+        Class<?> settingsActivityClass = Class.forName(SETTINGS_ACTIVITY, true, targetLoader);
+        Class<?> settingsUiClass = Class.forName("swipe.SwipeSettingsUI", true, swipeLoader);
+        mCreateSettingsUi = settingsUiClass.getMethod("createSettingsUI", Activity.class);
+        mClearSettingsRefs = settingsUiClass.getMethod("clearStaticRefs");
         // ImeZLinkDeepLinkActivity extends plain Activity and runs in the main
         // process.  It normally calls super.onCreate(), logs the (empty) deep
         // link and immediately finish()es.  For our explicit intent we switch
@@ -2163,7 +2133,8 @@ public final class RuntimeBootstrap {
     }
 
     private static void installOpenSettingsRedirect() throws Exception {
-        Method open = functionManagerClass.getDeclaredMethod("OpenSwipeSettings");
+        Method open = Class.forName("swipe.FunctionManager", true, swipeLoader)
+                .getDeclaredMethod("OpenSwipeSettings");
         XposedBridge.hookMethod(open, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
@@ -2174,6 +2145,8 @@ public final class RuntimeBootstrap {
     }
 
     private static void installAboutEntry() throws Exception {
+        if (aboutFragmentClass == null) aboutFragmentClass = Class.forName(
+                "com.bytedance.android.input.fragment.settings.AboutFragment", true, targetLoader);
         Method onCreateView = aboutFragmentClass.getDeclaredMethod("onCreateView",
                 LayoutInflater.class, ViewGroup.class, Bundle.class);
         XposedBridge.hookMethod(onCreateView, new XC_MethodHook() {
@@ -2246,19 +2219,6 @@ public final class RuntimeBootstrap {
 
     private static int dp(Context context, int value) {
         return Math.round(value * context.getResources().getDisplayMetrics().density);
-    }
-
-    // ---------------------------------------------------------------------
-    // Original donor runtime hooks, filtered by HookPolicy.
-    // ---------------------------------------------------------------------
-    private static void installOriginalDonorHooks() {
-        try {
-            Method installAll = lshookClass.getMethod("installAll", String.class, String.class);
-            installAll.invoke(null, "", "");
-            Bridge.log("donor hooks: " + Bridge.diagnostics());
-        } catch (Throwable error) {
-            Bridge.logError("donor installAll", unwrap(error));
-        }
     }
 
     private static Throwable unwrap(Throwable error) {

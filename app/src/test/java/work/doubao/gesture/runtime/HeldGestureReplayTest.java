@@ -83,11 +83,15 @@ public class HeldGestureReplayTest {
     public void holdDownOnlyForComposingPreeditInEditorKeepsNormalSelectionAnimations() {
         // Normal selected text without in-editor pinyin preedit: deliver real-time
         // DOWN/MOVE/UP so host press bubbles and native up-swipe animation work.
-        assertFalse(RuntimeBootstrap.shouldHoldDownForEditorState(true, false));
-        assertFalse(RuntimeBootstrap.shouldHoldDownForEditorState(false, false));
-        // "显示在输入框" with active composing preedit still protects selection.
-        assertTrue(RuntimeBootstrap.shouldHoldDownForEditorState(true, true));
-        assertFalse(RuntimeBootstrap.shouldHoldDownForEditorState(false, true));
+        java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.function.BooleanSupplier selected = () -> { reads.incrementAndGet(); return true; };
+        for (int i = 0; i < 1000; i++) {
+            assertFalse(RuntimeBootstrap.shouldQuerySelection(false, selected));
+        }
+        assertEquals(0, reads.get());
+        assertTrue(RuntimeBootstrap.shouldQuerySelection(true, selected));
+        assertEquals(1, reads.get());
+        assertFalse(RuntimeBootstrap.shouldQuerySelection(true, () -> false));
     }
 
     @Test

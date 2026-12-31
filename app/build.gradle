@@ -25,8 +25,8 @@ android {
         applicationId 'work.doubao.gesture'
         minSdk 26
         targetSdk 35
-        versionCode 20066
-        versionName '2.1.56'
+        versionCode 20069
+        versionName '2.1.59'
     }
 
     buildTypes {
@@ -53,6 +53,10 @@ android {
         unitTests.returnDefaultValues = false
         unitTests.all {
             jvmArgs '-Xverify:none'
+            // Isolate Robolectric's extracted ICU/fonts from stale shared Windows temp caches.
+            def testTemp = layout.buildDirectory.dir("tmp/robolectric/" + name).get().asFile
+            systemProperty 'java.io.tmpdir', testTemp.absolutePath
+            doFirst { testTemp.mkdirs() }
         }
     }
 

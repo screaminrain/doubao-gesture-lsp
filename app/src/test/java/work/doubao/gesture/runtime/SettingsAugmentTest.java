@@ -1,6 +1,7 @@
 package work.doubao.gesture.runtime;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -31,6 +32,8 @@ public class SettingsAugmentTest {
         assertTrue(SettingsAugment.isSwipeKey("swipe_label_color_light_67"));
         assertTrue(SettingsAugment.isSwipeKey("show_swipe_label"));
         assertTrue(SettingsAugment.isSwipeKey("swipe_down_threshold"));
+        assertTrue(SettingsAugment.isSwipeKey("move_speed"));
+        assertFalse(SettingsAugment.isSwipeKey("move_speed_fake"));
         assertFalse(SettingsAugment.isSwipeKey("ai_api_key"));
         assertFalse(SettingsAugment.isSwipeKey("toolbar_enabled"));
         assertFalse(SettingsAugment.isSwipeKey("blur_enabled"));
@@ -53,6 +56,63 @@ public class SettingsAugmentTest {
         }
         assertNotNull("backup card must still be present below the spacer", card);
         assertTrue(containsButton(card, "恢复配置"));
+    }
+
+    @Test public void invalidBackupsNeverClearExistingPreferences() throws Exception {
+        android.content.SharedPreferences prefs = org.robolectric.RuntimeEnvironment.getApplication()
+                .getSharedPreferences("test-invalid-backup", 0);
+        prefs.edit().putString("67", "copy").putString("move_speed", "normal").commit();
+        for (org.json.JSONObject bad : new org.json.JSONObject[]{
+                new org.json.JSONObject(),
+                new org.json.JSONObject().put("swipe_symbol_fake", "bad"),
+                new org.json.JSONObject().put("68", "copy").put("69", 42),
+                new org.json.JSONObject().put("68", "copy").put("move_speed", "turbo"),
+                new org.json.JSONObject().put("move_speed", 25),
+                new org.json.JSONObject().put("move_threshold_lr", "NaN")}) {
+            org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                    () -> SettingsAugment.restoreValues(prefs, bad, true));
+            org.junit.Assert.assertEquals("copy", prefs.getString("67", ""));
+            assertEquals("normal", prefs.getString("move_speed", ""));
+            assertFalse(prefs.contains("68"));
+        }
+    }
+
+    @Test public void restorePreservesLegacyThresholdsAndReplacesNewOnes() throws Exception {
+        android.content.SharedPreferences prefs = org.robolectric.RuntimeEnvironment.getApplication()
+                .getSharedPreferences("test-versioned-backup", 0);
+        prefs.edit().putString("67", "copy").putString("move_threshold_lr", "9")
+                .putString("move_speed", "fast").putString("clipboard_auto_close", "true").commit();
+        org.json.JSONObject values = new org.json.JSONObject().put("swipe_symbol_52", "@");
+        SettingsAugment.restoreValues(prefs, values, false);
+        assertFalse(prefs.contains("67"));
+        org.junit.Assert.assertEquals("9", prefs.getString("move_threshold_lr", ""));
+        assertEquals("fast", prefs.getString("move_speed", ""));
+        SettingsAugment.restoreValues(prefs, values.put("move_threshold_ud", "28"), true);
+        assertEquals("fast", prefs.getString("move_speed", ""));
+        assertFalse(prefs.contains("move_threshold_lr"));
+        org.junit.Assert.assertEquals("28", prefs.getString("move_threshold_ud", ""));
+        org.junit.Assert.assertEquals("true", prefs.getString("clipboard_auto_close", ""));
+    }
+
+    @Test public void speedBackupWritesImplicitDefaultAndRestoresEachMode() throws Exception {
+        android.content.SharedPreferences source = org.robolectric.RuntimeEnvironment.getApplication()
+                .getSharedPreferences("speed-source", 0);
+        android.content.SharedPreferences target = org.robolectric.RuntimeEnvironment.getApplication()
+                .getSharedPreferences("speed-target", 0);
+        source.edit().putString("67", "copy").commit();
+        target.edit().putString("move_speed", "adaptive").commit();
+        org.json.JSONObject values = SettingsAugment.exportValues(source);
+        assertEquals("fine", values.getString("move_speed"));
+        assertFalse(source.contains("move_speed"));
+        SettingsAugment.restoreValues(target, values, true);
+        assertEquals("fine", target.getString("move_speed", ""));
+        for (String speed : new String[]{"normal", "fast", "adaptive", "fine"}) {
+            source.edit().putString("move_speed", speed).commit();
+            values = SettingsAugment.exportValues(source);
+            assertEquals(speed, values.getString("move_speed"));
+            SettingsAugment.restoreValues(target, values, true);
+            assertEquals(speed, target.getString("move_speed", ""));
+        }
     }
 
     private static boolean containsButton(ViewGroup group, String label) {

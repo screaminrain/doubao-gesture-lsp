@@ -15,6 +15,7 @@ import android.inputmethodservice.InputMethodService;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -69,9 +70,34 @@ public class TextEditPanel {
     private static WeakReference<View> lastToolbarHost = new WeakReference<>(null);
     private static WeakReference<View> lastIndicator = new WeakReference<>(null);
     private static WeakReference<InputViewRoot> lastInputRoot = new WeakReference<>(null);
-    private static WeakReference<View> lastAttachedIdle = new WeakReference<>(null);
+    private static final View.OnLayoutChangeListener PANEL_LAYOUT = new View.OnLayoutChangeListener() {
+        @Override
+        public void onLayoutChange(View view, int l, int t, int r, int b,
+                                   int ol, int ot, int or, int ob) {
+            if ((view == lastIdleToolbar.get() || view == lastOverlay.get()) && isOpen()) {
+                positionOverlay();
+            }
+        }
+    };
+    private static final View.OnAttachStateChangeListener IDLE_ATTACH = new View.OnAttachStateChangeListener() {
+        @Override
+        public void onViewAttachedToWindow(View view) {
+            if (view == lastIdleToolbar.get() && isOpen()) positionOverlay();
+        }
+
+        @Override
+        public void onViewDetachedFromWindow(View view) {
+            if (view == lastIdleToolbar.get()) closeNow();
+        }
+    };
+    // Cache only field lookups. The host can replace or mutate the list and its models.
+    private static volatile Field toolbarListField;
+    private static volatile Field buttonNameField;
+    private static volatile Field buttonVisibleField;
     private static final ThreadLocal<Boolean> GRID_LABEL_GUARD = new ThreadLocal<>();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    // Only used synchronously on the UI thread during positioning.
+    private static final int[] WINDOW_LOCATION = new int[2];
     private static Runnable repeatRunnable;
     private static boolean selectMode = false;
     private static int selectionAnchor = -1;
@@ -93,32 +119,27 @@ public class TextEditPanel {
 
     public static void onIdleToolbarRefreshed(Object candidateIdleView) {
         if (!(candidateIdleView instanceof View)) return;
-        View view = (View) candidateIdleView;
-        lastIdleToolbar = new WeakReference<>(view);
-        attachIdleLifecycleHooks(view);
+        attachIdleLifecycleHooks((View) candidateIdleView);
         if (isOpen()) positionOverlay();
     }
 
-    private static void attachIdleLifecycleHooks(final View idleView) {
-        if (lastAttachedIdle.get() == idleView) return;
-        lastAttachedIdle = new WeakReference<>(idleView);
-        idleView.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
-            @Override
-            public void onLayoutChange(View v, int l, int t, int r, int b,
-                                       int ol, int ot, int or, int ob) {
-                if (isOpen()) positionOverlay();
-            }
-        });
-        idleView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            @Override
-            public void onViewAttachedToWindow(View v) {
-                if (isOpen()) positionOverlay();
-            }
-            @Override
-            public void onViewDetachedFromWindow(View v) {
-                closeNow();
-            }
-        });
+    private static void attachIdleLifecycleHooks(View idleView) {
+        View previous = lastIdleToolbar.get();
+        if (previous == idleView) return;
+        if (previous != null) {
+            previous.removeOnLayoutChangeListener(PANEL_LAYOUT);
+            previous.removeOnAttachStateChangeListener(IDLE_ATTACH);
+        }
+        lastIdleToolbar = new WeakReference<>(idleView);
+        idleView.addOnLayoutChangeListener(PANEL_LAYOUT);
+        idleView.addOnAttachStateChangeListener(IDLE_ATTACH);
+    }
+
+    private static Field cachedField(Field field, Class<?> owner, String name) throws Exception {
+        if (field != null && field.getDeclaringClass() == owner) return field;
+        Field resolved = owner.getDeclaredField(name);
+        resolved.setAccessible(true);
+        return resolved;
     }
 
     public static void refreshToolbarIcon() {
@@ -130,8 +151,8 @@ public class TextEditPanel {
         if (!isEnabled() || config == null) return config;
         try {
             Class<?> configClass = config.getClass();
-            Field listField = configClass.getDeclaredField("a");
-            listField.setAccessible(true);
+            Field listField = cachedField(toolbarListField, configClass, "a");
+            if (listField != toolbarListField) toolbarListField = listField;
             Object rawList = listField.get(config);
             if (!(rawList instanceof List)) return config;
             List<?> source = (List<?>) rawList;
@@ -140,57 +161,44 @@ public class TextEditPanel {
             boolean userOrdered = prefs != null && prefs.getBoolean(PREF_USER_ORDERED, false);
 
             Object existing = null;
+            Field nameField = buttonNameField;
             int existingIndex = -1;
             for (int i = 0; i < source.size(); i++) {
                 Object item = source.get(i);
-                if (BUTTON_NAME.equals(readField(item, "a"))) {
+                if (item == null) continue;
+                nameField = cachedField(nameField, item.getClass(), "a");
+                if (BUTTON_NAME.equals(nameField.get(item))) {
                     existing = item;
                     existingIndex = i;
                     break;
                 }
             }
 
-            ArrayList<Object> out = new ArrayList<>();
-            boolean changed = false;
-            if (removed) {
-                if (existing == null || !readBooleanField(existing, "c")) return config;
-                for (int i = 0; i < source.size(); i++) {
-                    Object item = source.get(i);
-                    if (i == existingIndex) out.add(cloneButton(existing, false));
-                    else out.add(item);
-                }
-                changed = true;
-            } else if (!userOrdered) {
-                Object model = existing != null
-                        ? cloneButton(existing, true)
-                        : createButtonModel(config, true);
-                out.add(model);
-                for (int i = 0; i < source.size(); i++) {
-                    if (i != existingIndex) out.add(source.get(i));
-                }
-                changed = existing == null || existingIndex != 0 || !readBooleanField(existing, "c");
+            if (nameField != null && nameField != buttonNameField) buttonNameField = nameField;
+            if (removed && existing == null) return config;
+            boolean moveFirst = !removed && !userOrdered && existingIndex > 0;
+            boolean targetVisible = !removed;
+            boolean visible = false;
+            if (existing != null) {
+                Field visibility = cachedField(buttonVisibleField, existing.getClass(), "c");
+                if (visibility != buttonVisibleField) buttonVisibleField = visibility;
+                visible = Boolean.TRUE.equals(visibility.get(existing));
+                if (visible == targetVisible && !moveFirst) return config;
+            }
+
+            // Preserve native ordering after a drag, and leave hidden entries in their slots.
+            ArrayList<Object> out = new ArrayList<>(source);
+            if (existing == null) {
+                out.add(0, createButtonModel(config, true));
             } else {
-                boolean found = false;
-                for (int i = 0; i < source.size(); i++) {
-                    Object item = source.get(i);
-                    if (i == existingIndex) {
-                        found = true;
-                        if (readBooleanField(item, "c")) {
-                            out.add(item);
-                        } else {
-                            out.add(cloneButton(item, true));
-                            changed = true;
-                        }
-                    } else {
-                        out.add(item);
-                    }
-                }
-                if (!found) {
-                    out.add(0, createButtonModel(config, true));
-                    changed = true;
+                Object model = visible == targetVisible ? existing : cloneButton(existing, targetVisible);
+                if (moveFirst) {
+                    out.remove(existingIndex);
+                    out.add(0, model);
+                } else {
+                    out.set(existingIndex, model);
                 }
             }
-            if (!changed) return config;
             Field alignmentField = configClass.getDeclaredField("b");
             alignmentField.setAccessible(true);
             int alignment = alignmentField.getInt(config);
@@ -260,10 +268,17 @@ public class TextEditPanel {
 
     public static void applyToolbarIcon(ImageView iconView, String buttonName) {
         if (iconView == null || !isEnabled() || !BUTTON_NAME.equals(buttonName)) return;
-        iconView.setImageDrawable(new CursorIconDrawable(iconView.getContext()));
-        iconView.setTag(TAG_ICON);
-        iconView.setContentDescription("文字编辑");
-        lastIconButton = new WeakReference<>(iconView);
+        Drawable current = iconView.getDrawable();
+        if (!(current instanceof CursorIconDrawable)) {
+            iconView.setImageDrawable(new CursorIconDrawable(iconView.getContext()));
+        } else {
+            current.invalidateSelf();
+        }
+        if (!TAG_ICON.equals(iconView.getTag())) iconView.setTag(TAG_ICON);
+        if (!TextUtils.equals(iconView.getContentDescription(), "文字编辑")) {
+            iconView.setContentDescription("文字编辑");
+        }
+        if (lastIconButton.get() != iconView) lastIconButton = new WeakReference<>(iconView);
     }
 
     public static void onToolbarGridItem(Object itemView, String key) {
@@ -302,8 +317,13 @@ public class TextEditPanel {
             Field iconField = itemView.getClass().getField("a");
             Object iconView = iconField.get(itemView);
             if (iconView instanceof ImageView) {
-                ((ImageView) iconView).setImageDrawable(
-                        new CursorIconDrawable(((ImageView) iconView).getContext()));
+                ImageView imageView = (ImageView) iconView;
+                Drawable current = imageView.getDrawable();
+                if (!(current instanceof CursorIconDrawable)) {
+                    imageView.setImageDrawable(new CursorIconDrawable(imageView.getContext()));
+                } else {
+                    current.invalidateSelf();
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -353,11 +373,6 @@ public class TextEditPanel {
         Field field = target.getClass().getDeclaredField(name);
         field.setAccessible(true);
         return field.get(target);
-    }
-
-    private static boolean readBooleanField(Object target, String name) throws Exception {
-        Object value = readField(target, name);
-        return value instanceof Boolean && (Boolean) value;
     }
 
     private static int readIntField(Object target, String name) throws Exception {
@@ -680,7 +695,7 @@ public class TextEditPanel {
         lastPanelHost = new WeakReference<>(container);
         lastToolbarHost = new WeakReference<>(toolbar);
         View idle = findIdleToolbar(root);
-        if (idle != null) lastIdleToolbar = new WeakReference<>(idle);
+        if (idle != null) attachIdleLifecycleHooks(idle);
 
         Context baseForPanel = serviceContext != null ? serviceContext
                 : (context != null ? context : container.getContext());
@@ -710,13 +725,7 @@ public class TextEditPanel {
         container.addView(indicator, indicatorLp);
         lastIndicator = new WeakReference<>(indicator);
         positionOverlay();
-        content.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
-            @Override
-            public void onLayoutChange(View v, int l, int t, int r, int b,
-                                       int ol, int ot, int or, int ob) {
-                if (isOpen()) positionOverlay();
-            }
-        });
+        content.addOnLayoutChangeListener(PANEL_LAYOUT);
         View button = lastIconButton.get();
         if (button != null) button.invalidate();
     }
@@ -731,7 +740,7 @@ public class TextEditPanel {
             } catch (Throwable ignored) {
             }
         }
-        InputViewRoot ivr = CustomToolbar.inst;
+        InputViewRoot ivr = currentInputViewRoot();
         if (ivr != null) {
             View whole = ivr.findViewById(Resolved.RES_KEYBOARD_WHOLE);
             return whole != null ? whole : ivr;
@@ -751,8 +760,12 @@ public class TextEditPanel {
             parent = parent.getParent();
         }
         if (root instanceof InputViewRoot) return (InputViewRoot) root;
-        if (CustomToolbar.inst != null) return CustomToolbar.inst;
-        return null;
+        return currentInputViewRoot();
+    }
+
+    private static InputViewRoot currentInputViewRoot() {
+        Object inputRoot = HostAnchors.mainInputViewRoot(ImeService.P);
+        return inputRoot instanceof InputViewRoot ? (InputViewRoot) inputRoot : null;
     }
 
     private static ViewGroup resolveMainContainer(View root, InputViewRoot inputRoot) {
@@ -820,7 +833,7 @@ public class TextEditPanel {
 
     private static View findIdleToolbar(View root) {
         View cached = lastIdleToolbar.get();
-        if (cached != null && cached.getContext() == root.getContext()) return cached;
+        if (cached != null && cached.getRootView() == root.getRootView()) return cached;
         return findViewBySimpleName(root, "CandidateIdleView");
     }
 
@@ -849,25 +862,32 @@ public class TextEditPanel {
                 ? (RelativeLayout.LayoutParams) raw
                 : new RelativeLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
-        lp.height = parent.getHeight() > top
+        int height = parent.getHeight() > top
                 ? parent.getHeight() - top : ViewGroup.LayoutParams.MATCH_PARENT;
-        lp.leftMargin = 0;
-        lp.rightMargin = 0;
-        lp.topMargin = top;
-        overlay.setLayoutParams(lp);
+        if (lp != raw || lp.width != ViewGroup.LayoutParams.MATCH_PARENT || lp.height != height
+                || lp.leftMargin != 0 || lp.rightMargin != 0 || lp.topMargin != top) {
+            lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.height = height;
+            lp.leftMargin = lp.rightMargin = 0;
+            lp.topMargin = top;
+            overlay.setLayoutParams(lp);
+        }
 
-        if (indicator != null) {
+        if (indicator != null && indicator.getParent() == parent) {
             int size = dp(parent.getContext(), 12);
-            RelativeLayout.LayoutParams ilp = indicator.getLayoutParams() instanceof RelativeLayout.LayoutParams
-                    ? (RelativeLayout.LayoutParams) indicator.getLayoutParams()
-                    : new RelativeLayout.LayoutParams(size, size);
-            ilp.width = size;
-            ilp.height = size;
-            ilp.topMargin = Math.max(0, top - size / 2);
-            ilp.leftMargin = computeIndicatorLeft(parent, toolbar, size);
-            indicator.setLayoutParams(ilp);
-            indicator.bringToFront();
+            int indicatorTop = Math.max(0, top - size / 2);
+            int left = computeIndicatorLeft(parent, toolbar, size);
+            ViewGroup.LayoutParams current = indicator.getLayoutParams();
+            RelativeLayout.LayoutParams ilp = current instanceof RelativeLayout.LayoutParams
+                    ? (RelativeLayout.LayoutParams) current : new RelativeLayout.LayoutParams(size, size);
+            if (ilp != current || ilp.width != size || ilp.height != size
+                    || ilp.topMargin != indicatorTop || ilp.leftMargin != left) {
+                ilp.width = ilp.height = size;
+                ilp.topMargin = indicatorTop;
+                ilp.leftMargin = left;
+                indicator.setLayoutParams(ilp);
+            }
+            if (parent.getChildAt(parent.getChildCount() - 1) != indicator) indicator.bringToFront();
         }
     }
 
@@ -893,11 +913,10 @@ public class TextEditPanel {
     private static int computeIndicatorLeft(ViewGroup parent, View toolbar, int size) {
         View icon = findToolbarIcon(toolbar);
         if (icon != null && icon.getWidth() > 0) {
-            int[] ir = new int[2];
-            int[] pr = new int[2];
-            icon.getLocationInWindow(ir);
-            parent.getLocationInWindow(pr);
-            int center = ir[0] - pr[0] + icon.getWidth() / 2;
+            icon.getLocationInWindow(WINDOW_LOCATION);
+            int iconX = WINDOW_LOCATION[0];
+            parent.getLocationInWindow(WINDOW_LOCATION);
+            int center = iconX - WINDOW_LOCATION[0] + icon.getWidth() / 2;
             int max = Math.max(0, parent.getWidth() - size);
             return Math.max(0, Math.min(center - size / 2, max));
         }
@@ -936,21 +955,23 @@ public class TextEditPanel {
     }
 
     private static final class IndicatorView extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+
         IndicatorView(Context context) {
             super(context);
+            stroke.setStyle(Paint.Style.STROKE);
         }
         @Override
         protected void onDraw(Canvas canvas) {
             float w = getWidth(), h = getHeight();
             boolean dark = ThemeManager.isDarkMode();
             float strokePx = dp(getContext(), 1);
-            Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
             fill.setColor(dark ? 0xFF202026 : 0xFFF8F8FA);
-            Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-            stroke.setStyle(Paint.Style.STROKE);
             stroke.setStrokeWidth(strokePx);
             stroke.setColor(dark ? 0x33FFFFFF : 0x22000000);
-            Path path = new Path();
+            path.rewind();
             path.moveTo(w / 2, strokePx / 2);
             path.lineTo(w - strokePx, h - strokePx / 2);
             path.lineTo(strokePx, h - strokePx / 2);
@@ -1024,9 +1045,13 @@ public class TextEditPanel {
     private static final float PAD_WIDTH_WEIGHT = 1.42f;
     private static final float PAD_SIDE_GAP_DP = 10f;
     private static final float KEY_GAP_DP = 6f;
+    private static final float PAD_DESIGN_SIZE_DP = 170f;
+    private static final float PAD_CENTER_SIZE_DP = 72f;
+    private static final float PAD_ARROW_SIZE_DP = 52f;
+    private static final float PAD_ARROW_INSET_DP = 9f;
 
     private static void buildDirectionPad(Context context, FrameLayout padArea) {
-        int padSize = dp(context, 170);
+        int padSize = dp(context, PAD_DESIGN_SIZE_DP);
         FrameLayout padViewport = new ScaledSquareLayout(context, padSize);
         padArea.addView(padViewport, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         FrameLayout padStage = new FrameLayout(context);
@@ -1067,7 +1092,7 @@ public class TextEditPanel {
                 refreshSelectCenter(centerCircle);
             }
         });
-        int centerSize = dp(context, 72);
+        int centerSize = dp(context, PAD_CENTER_SIZE_DP);
         FrameLayout.LayoutParams centerLp = new FrameLayout.LayoutParams(
                 centerSize, centerSize, Gravity.CENTER);
         padStage.addView(centerCircle, centerLp);
@@ -1076,6 +1101,8 @@ public class TextEditPanel {
     }
 
     private static final class PadDiscView extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+
         PadDiscView(Context context) {
             super(context);
         }
@@ -1084,9 +1111,8 @@ public class TextEditPanel {
         protected void onDraw(Canvas canvas) {
             float w = getWidth(), h = getHeight();
             if (w == 0 || h == 0) return;
-            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-            p.setColor(cardColor(getContext()));
-            canvas.drawCircle(w * 0.5f, h * 0.5f, Math.min(w, h) * 0.49f, p);
+            fill.setColor(cardColor(getContext()));
+            canvas.drawCircle(w * 0.5f, h * 0.5f, Math.min(w, h) * 0.49f, fill);
         }
     }
 
@@ -1398,13 +1424,24 @@ public class TextEditPanel {
         box.addView(icon, new FrameLayout.LayoutParams(-1, -1));
         box.setClickable(true);
         box.setFocusable(true);
+        box.setContentDescription("up".equals(dir) ? "向上移动"
+                : "down".equals(dir) ? "向下移动"
+                : "left".equals(dir) ? "向左移动" : "向右移动");
         bindAction(box, true, action);
-        int size = dp(context, 52);
+        int size = dp(context, PAD_ARROW_SIZE_DP);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(size, size, gravity);
-        if (gravity == (Gravity.TOP | Gravity.CENTER_HORIZONTAL)) lp.topMargin = dp(context, 9);
-        if (gravity == (Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL)) lp.bottomMargin = dp(context, 9);
-        if (gravity == (Gravity.START | Gravity.CENTER_VERTICAL)) lp.leftMargin = dp(context, 9);
-        if (gravity == (Gravity.END | Gravity.CENTER_VERTICAL)) lp.rightMargin = dp(context, 9);
+        if (gravity == (Gravity.TOP | Gravity.CENTER_HORIZONTAL)) {
+            lp.topMargin = dp(context, PAD_ARROW_INSET_DP);
+        }
+        if (gravity == (Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL)) {
+            lp.bottomMargin = dp(context, PAD_ARROW_INSET_DP);
+        }
+        if (gravity == (Gravity.START | Gravity.CENTER_VERTICAL)) {
+            lp.leftMargin = dp(context, PAD_ARROW_INSET_DP);
+        }
+        if (gravity == (Gravity.END | Gravity.CENTER_VERTICAL)) {
+            lp.rightMargin = dp(context, PAD_ARROW_INSET_DP);
+        }
         parent.addView(box, lp);
     }
 
@@ -1546,6 +1583,8 @@ public class TextEditPanel {
     }
 
     private static final class SelectCircleView extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+
         SelectCircleView(Context context) {
             super(context);
         }
@@ -1554,7 +1593,6 @@ public class TextEditPanel {
         protected void onDraw(Canvas canvas) {
             int w = getWidth(), h = getHeight();
             if (w == 0 || h == 0) return;
-            Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
             float cx = w * 0.5f, cy = h * 0.5f, radius = Math.min(w, h) * 0.5f;
             if (!selectMode) {
                 fill.setColor(isDarkTheme() ? 0xFF20242B : 0xFFEEF2F5);
@@ -1686,8 +1724,8 @@ public class TextEditPanel {
             @Override
             public void run(InputConnection ic) {
                 if (selectMode) {
-                    ExtractedText et = ic.getExtractedText(new ExtractedTextRequest(), 0);
-                    selectionAnchor = et != null ? et.selectionStart : -1;
+                    EditorState state = readEditorState(ic);
+                    selectionAnchor = state != null ? state.offset + state.selectionStart : -1;
                 } else {
                     selectionAnchor = -1;
                 }
@@ -1696,49 +1734,159 @@ public class TextEditPanel {
     }
 
     private static void moveHorizontal(final boolean left) {
-        final int delta = left ? -1 : 1;
-        final int keyCode = left ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT;
         withIc(new IcAction() {
             @Override
             public void run(InputConnection ic) {
-                if (!selectMode) {
-                    sendKey(ic, keyCode, 0);
-                    return;
-                }
-                ExtractedText et = ic.getExtractedText(new ExtractedTextRequest(), 0);
-                if (et != null && et.text != null) {
-                    int len = et.text.length();
-                    int anchor = selectionAnchor >= 0 && selectionAnchor <= len ? selectionAnchor : et.selectionStart;
-                    anchor = Math.max(0, Math.min(len, anchor));
-                    selectionAnchor = anchor;
-                    int cursor = et.selectionEnd == anchor ? et.selectionStart : et.selectionEnd;
-                    int next = Math.max(0, Math.min(len, cursor + delta));
-                    ic.setSelection(anchor, next);
+                EditorState state = readEditorState(ic);
+                if (state == null) return;
+                if (selectMode) {
+                    int anchor = resolveSelectionAnchor(state);
+                    int cursor = selectionFocus(state, anchor);
+                    int next = left
+                            ? TextUtils.getOffsetBefore(state.text, cursor)
+                            : TextUtils.getOffsetAfter(state.text, cursor);
+                    setEditorSelection(ic, state, anchor, next);
+                } else if (state.selectionStart != state.selectionEnd) {
+                    int next = left
+                            ? Math.min(state.selectionStart, state.selectionEnd)
+                            : Math.max(state.selectionStart, state.selectionEnd);
+                    setEditorSelection(ic, state, next, next);
                 } else {
-                    sendKey(ic, keyCode, KeyEvent.META_SHIFT_ON);
+                    int next = left
+                            ? TextUtils.getOffsetBefore(state.text, state.selectionEnd)
+                            : TextUtils.getOffsetAfter(state.text, state.selectionEnd);
+                    setEditorSelection(ic, state, next, next);
                 }
             }
         });
     }
 
-    private static void moveVertical(boolean up) {
-        final int keyCode = up ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN;
+    private static void moveVertical(final boolean up) {
         withIc(new IcAction() {
             @Override
             public void run(InputConnection ic) {
-                sendKey(ic, keyCode, selectMode ? KeyEvent.META_SHIFT_ON : 0);
+                EditorState state = readEditorState(ic);
+                if (state == null) return;
+                int anchor = selectMode ? resolveSelectionAnchor(state) : -1;
+                int cursor = selectMode ? selectionFocus(state, anchor) : state.selectionEnd;
+                int next = verticalTarget(state.text, cursor, up);
+                if (next == cursor) return;
+                if (selectMode) {
+                    setEditorSelection(ic, state, anchor, next);
+                } else {
+                    setEditorSelection(ic, state, next, next);
+                }
             }
         });
     }
 
-    private static void moveLineEdge(boolean toStart) {
-        final int keyCode = toStart ? KeyEvent.KEYCODE_MOVE_HOME : KeyEvent.KEYCODE_MOVE_END;
+    private static void moveLineEdge(final boolean toStart) {
         withIc(new IcAction() {
             @Override
             public void run(InputConnection ic) {
-                sendKey(ic, keyCode, selectMode ? KeyEvent.META_SHIFT_ON : 0);
+                EditorState state = readEditorState(ic);
+                if (state == null) return;
+                int anchor = selectMode ? resolveSelectionAnchor(state) : -1;
+                int cursor = selectMode ? selectionFocus(state, anchor) : state.selectionEnd;
+                int next = toStart
+                        ? lineStart(state.text, cursor)
+                        : lineEnd(state.text, cursor);
+                if (selectMode) {
+                    setEditorSelection(ic, state, anchor, next);
+                } else {
+                    setEditorSelection(ic, state, next, next);
+                }
             }
         });
+    }
+
+    private static final class EditorState {
+        final CharSequence text;
+        final int selectionStart;
+        final int selectionEnd;
+
+        final int offset;
+
+        EditorState(ExtractedText et, int selectionStart, int selectionEnd) {
+            this.text = et.text;
+            this.offset = et.startOffset;
+            this.selectionStart = selectionStart;
+            this.selectionEnd = selectionEnd;
+        }
+    }
+
+    private static EditorState readEditorState(InputConnection ic) {
+        ExtractedText et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+        int[] local = FunctionManager.windowSelection(et);
+        if (local == null || et.text.length() == 0) return null;
+        return new EditorState(et, local[0], local[1]);
+    }
+
+    private static int resolveSelectionAnchor(EditorState state) {
+        // Persist an absolute anchor even if the editor changes its extracted window.
+        int anchor = selectionAnchor - state.offset;
+        if (anchor != state.selectionStart && anchor != state.selectionEnd) {
+            anchor = state.selectionStart;
+            selectionAnchor = state.offset + anchor;
+        }
+        return anchor;
+    }
+
+    private static int selectionFocus(EditorState state, int anchor) {
+        return state.selectionEnd == anchor ? state.selectionStart : state.selectionEnd;
+    }
+
+    private static void setEditorSelection(InputConnection ic, EditorState state, int start, int end) {
+        boolean batched = ic.beginBatchEdit();
+        try {
+            ic.setSelection(state.offset + start, state.offset + end);
+        } finally {
+            if (batched) ic.endBatchEdit();
+        }
+    }
+
+    private static int lineStart(CharSequence text, int offset) {
+        int cursor = Math.max(0, Math.min(text.length(), offset));
+        for (int i = cursor - 1; i >= 0; i--) {
+            if (text.charAt(i) == '\n') return i + 1;
+        }
+        return 0;
+    }
+
+    private static int lineEnd(CharSequence text, int offset) {
+        int cursor = Math.max(0, Math.min(text.length(), offset));
+        for (int i = cursor; i < text.length(); i++) {
+            if (text.charAt(i) == '\n') return i;
+        }
+        return text.length();
+    }
+
+    private static int verticalTarget(CharSequence text, int cursor, boolean up) {
+        int length = text.length();
+        int position = Math.max(0, Math.min(length, cursor));
+        int start = lineStart(text, position);
+        int end = lineEnd(text, position);
+        int column = Math.max(0, position - start);
+        if (up) {
+            if (start == 0) return position;
+            int previousEnd = start - 1;
+            int previousStart = lineStart(text, previousEnd);
+            return lineColumnOffset(text, previousStart, previousEnd, column);
+        }
+        if (end >= length) return position;
+        int nextStart = end + 1;
+        int nextEnd = lineEnd(text, nextStart);
+        return lineColumnOffset(text, nextStart, nextEnd, column);
+    }
+
+    private static int lineColumnOffset(CharSequence text, int start, int end, int column) {
+        int target = Math.min(end, start + Math.max(0, column));
+        if (target > start && target < end
+                && Character.isLowSurrogate(text.charAt(target))
+                && Character.isHighSurrogate(text.charAt(target - 1))) {
+            target--;
+        }
+        return target;
     }
 
     private static void selectAll() {

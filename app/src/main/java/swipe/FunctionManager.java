@@ -1,10 +1,8 @@
 package swipe;
 
-import android.R;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
-import android.content.Intent;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.SystemClock;
@@ -16,25 +14,73 @@ import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
-import android.widget.Toast;
+import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import com.bytedance.android.doubaoime.ImeService;
 import com.bytedance.android.doubaoime.KeyboardJni;
 import com.bytedance.android.input.keyboard.InputView;
-import com.bytedance.android.input.keyboard.areacontrol.InputViewRoot;
 import work.doubao.gesture.runtime.HostAnchors;
 import moe.shizuku.server.IShizukuService;
 import rikka.shizuku.Shizuku;
 import work.doubao.gesture.runtime.AppLaunchSettings;
 import work.doubao.gesture.runtime.AppLauncher;
+import work.doubao.gesture.runtime.RuntimeBootstrap;
 
 /* Decompiled from the original swipe.dex. */
 public class FunctionManager {
-    public static final int ACTION_COUNT = 23;
-    public static final String[] ACTION_MAP = {"none", "copy", "copyall", "cut", "cutall", "paste", "pasteall", "movecursor", "moveselect", "selectbefore", "selectafter", "selectall", "parastart", "paraend", "undo", "redo", "clipboard", "commonphrase", "imepicker", "togglebar", "openswipe", "openapp", "textedit"};
-    public static final String[] DISPLAY_NAMES = {"无", "复制", "全复制", "剪切", "全剪切", "粘贴", "全粘贴", "滑移", "滑选", "选前", "选后", "全选", "段前", "段后", "撤销", "重做", "剪贴板", "常用语", "输入法", "侧栏", "设置", "打开应用", "文字编辑"};
-    public static boolean sIsWeChatPaste = false;
-    public static int sPasteLength = 0;
-    public static int sPasteStart = 0;
+    public static final String[] ACTION_MAP = {"none", "copy", "copyall", "cut", "cutall", "paste", "pasteall", "movecursor", "moveselect", "selectbefore", "selectafter", "selectall", "parastart", "paraend", "undo", "redo", "clipboard", "commonphrase", "imepicker", "openswipe", "openapp", "textedit"};
+    public static final String[] DISPLAY_NAMES = {"无", "复制", "全复制", "剪切", "全剪切", "粘贴", "全粘贴", "滑移", "滑选", "选前", "选后", "全选", "段前", "段后", "撤销", "重做", "剪贴板", "常用语", "输入法", "设置", "打开应用", "文字编辑"};
+    public static final int ACTION_COUNT = ACTION_MAP.length;
+    private static volatile PasteUndo pasteUndo;
+
+    public static void clearPasteUndo() {
+        pasteUndo = null;
+    }
+
+    private static final class PasteUndo {
+        final WeakReference<InputConnection> connection;
+        final int fieldId;
+        final int start;
+        final int length;
+        final byte[] digest;
+
+        PasteUndo(InputConnection ic, int fieldId, int start, String text) {
+            this.connection = new WeakReference<>(ic);
+            this.fieldId = fieldId;
+            this.start = start;
+            this.length = text.length();
+            this.digest = fingerprint(text);
+        }
+
+        // Retain no plaintext clipboard contents while waiting for a possible undo.
+        private static byte[] fingerprint(String text) {
+            try {
+                return MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
+            } catch (NoSuchAlgorithmException unavailable) {
+                return null;
+            }
+        }
+
+        boolean matches(InputConnection ic, EditorInfo info) {
+            if (info == null || !"com.tencent.mm".equals(info.packageName)
+                    || fieldId != info.fieldId || connection.get() != ic) return false;
+            if (digest == null) return false;
+            try {
+                ExtractedText et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+                int[] local = windowSelection(et);
+                if (local == null || local[0] != local[1] || et.startOffset + local[0] != start + length) {
+                    return false;
+                }
+                CharSequence before = ic.getTextBeforeCursor(length, 0);
+                return before != null && before.length() == length
+                        && MessageDigest.isEqual(digest, fingerprint(before.toString()));
+            } catch (RuntimeException unavailable) {
+                return false;
+            }
+        }
+    }
 
     public static void Clipboard() {
         new Handler().postDelayed(new Runnable() { // from class: swipe.FunctionManager.1
@@ -64,7 +110,7 @@ public class FunctionManager {
             if (untranslatedText == null || untranslatedText.length() == 0) {
                 return;
             }
-            ClipboardManager clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard");
+            ClipboardManager clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService(Context.CLIPBOARD_SERVICE);
             if (clipboardManager == null) {
                 return;
             }
@@ -78,7 +124,7 @@ public class FunctionManager {
         inputConnection.beginBatchEdit();
         String selectedText = readSelectedText(inputConnection);
         if (selectedText != null && selectedText.length() != 0) {
-            ClipboardManager clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard");
+            ClipboardManager clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService(Context.CLIPBOARD_SERVICE);
             if (clipboardManager != null) {
                 clipboardManager.setPrimaryClip(ClipData.newPlainText("translate", selectedText));
             }
@@ -94,7 +140,7 @@ public class FunctionManager {
         }
         if (!isTranslateBoxVisible()) {
             String untranslatedText = KeyboardJni.getKeyboardJni().getUntranslatedText();
-            if (untranslatedText == null || untranslatedText.length() == 0 || (clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard")) == null) {
+            if (untranslatedText == null || untranslatedText.length() == 0 || (clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService(Context.CLIPBOARD_SERVICE)) == null) {
                 return;
             }
             clipboardManager.setPrimaryClip(ClipData.newPlainText("translate", untranslatedText));
@@ -104,86 +150,101 @@ public class FunctionManager {
         if (currentInputConnection == null) {
             return;
         }
-        currentInputConnection.beginBatchEdit();
         if (preferAppClipboard(service)) {
+            currentInputConnection.beginBatchEdit();
             ExtractedText extractedText = currentInputConnection.getExtractedText(new ExtractedTextRequest(), 0);
             int[] range = normalizedSelectionRange(extractedText);
-            currentInputConnection.performContextMenuAction(R.id.selectAll);
-            currentInputConnection.performContextMenuAction(R.id.copy);
+            currentInputConnection.performContextMenuAction(android.R.id.selectAll);
+            currentInputConnection.performContextMenuAction(android.R.id.copy);
             if (range != null) {
                 KeyboardJni.getKeyboardJni().setAssociationEnabled(false);
                 currentInputConnection.setSelection(range[0], range[1]);
                 KeyboardJni.getKeyboardJni().setAssociationEnabled(true);
             }
+            currentInputConnection.endBatchEdit();
         } else {
             copyAllViaRead(service, currentInputConnection);
         }
-        currentInputConnection.endBatchEdit();
     }
 
     public static void Cut() {
-        ClipboardManager clipboardManager;
-        ImeService service = KeyboardJni.getService();
-        if (service == null) {
-            return;
-        }
-        if (!isTranslateBoxVisible()) {
-            String untranslatedText = KeyboardJni.getKeyboardJni().getUntranslatedText();
-            if (untranslatedText != null && untranslatedText.length() != 0 && (clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard")) != null) {
-                clipboardManager.setPrimaryClip(ClipData.newPlainText("translate", untranslatedText));
-            }
-            nativeSetTranslateBoxCursorSurroundText("", "");
-            return;
-        }
-        InputConnection currentInputConnection = service.getCurrentInputConnection();
-        if (currentInputConnection == null) {
-            return;
-        }
-        currentInputConnection.beginBatchEdit();
-        String string = readSelectedText(currentInputConnection);
-        if (string != null && string.length() != 0) {
-            ClipboardManager clipboardManager2 = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard");
-            if (clipboardManager2 != null) {
-                clipboardManager2.setPrimaryClip(ClipData.newPlainText("translate", string));
-            }
-            deleteSelection(currentInputConnection);
-        }
-        currentInputConnection.endBatchEdit();
+        cut(false);
     }
 
     public static void CutAll() {
-        ClipboardManager clipboardManager;
+        cut(true);
+    }
+
+    private static void cut(boolean all) {
         ImeService service = KeyboardJni.getService();
-        if (service == null) {
-            return;
-        }
+        if (service == null) return;
+        ClipboardManager clipboard = (ClipboardManager) service.getApplicationContext()
+                .getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard == null) return;
         if (!isTranslateBoxVisible()) {
-            String untranslatedText = KeyboardJni.getKeyboardJni().getUntranslatedText();
-            if (untranslatedText != null && untranslatedText.length() != 0 && (clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard")) != null) {
-                clipboardManager.setPrimaryClip(ClipData.newPlainText("translate", untranslatedText));
-            }
-            nativeSetTranslateBoxCursorSurroundText("", "");
+            String text = KeyboardJni.getKeyboardJni().getUntranslatedText();
+            if (copyForCut(clipboard, text)) nativeSetTranslateBoxCursorSurroundText("", "");
             return;
         }
-        InputConnection currentInputConnection = service.getCurrentInputConnection();
-        if (currentInputConnection == null) {
-            return;
+        InputConnection ic = service.getCurrentInputConnection();
+        if (ic == null) return;
+        boolean batched = ic.beginBatchEdit();
+        try {
+            // Use the editor's full selection (including WeChat). ExtractedText can be a window.
+            if (all && !ic.performContextMenuAction(android.R.id.selectAll)) return;
+            String text = all ? readFullSelection(ic) : readSelectedText(ic);
+            if (copyForCut(clipboard, text)) deleteSelection(ic, text);
+        } finally {
+            if (batched) ic.endBatchEdit();
         }
-        currentInputConnection.beginBatchEdit();
-        if (preferAppClipboard(service)) {
-            currentInputConnection.performContextMenuAction(R.id.selectAll);
-            String string = readSelectedText(currentInputConnection);
-            if (string != null && string.length() != 0) {
-                ClipboardManager clipboardManager2 = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard");
-                if (clipboardManager2 != null) {
-                    clipboardManager2.setPrimaryClip(ClipData.newPlainText("translate", string));
+    }
+
+    private static boolean copyForCut(ClipboardManager clipboard, String text) {
+        if (text == null || text.isEmpty()) return false;
+        try {
+            clipboard.setPrimaryClip(ClipData.newPlainText("translate", text));
+            return true;
+        } catch (RuntimeException rejected) {
+            return false;
+        }
+    }
+
+    private static String readFullSelection(InputConnection ic) {
+        try {
+            CharSequence selected = ic.getSelectedText(0);
+            if (selected != null && selected.length() > 0) {
+                CharSequence before = ic.getTextBeforeCursor(1, 0);
+                CharSequence after = ic.getTextAfterCursor(1, 0);
+                if ((before != null && before.length() > 0) || (after != null && after.length() > 0)) {
+                    return null;
                 }
-                deleteSelection(currentInputConnection);
+                return selected.toString();
             }
-        } else {
-            cutAllViaRead(service, currentInputConnection);
+            ExtractedText et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+            int[] local = windowSelection(et);
+            if (local == null || et.startOffset != 0 || Math.min(local[0], local[1]) != 0
+                    || Math.max(local[0], local[1]) != et.text.length()) return null;
+            CharSequence after = ic.getTextAfterCursor(1, 0);
+            return after != null && after.length() == 0 ? et.text.toString() : null;
+        } catch (RuntimeException unavailable) {
+            return null;
         }
-        currentInputConnection.endBatchEdit();
+    }
+
+    // Keep the selection direction. Some editors report absolute positions outside the window.
+    static int[] windowSelection(ExtractedText et) {
+        if (et == null || et.text == null || et.startOffset < 0) return null;
+        int length = et.text.length();
+        if (et.startOffset > Integer.MAX_VALUE - length) return null;
+        int start = et.selectionStart;
+        int end = et.selectionEnd;
+        if (start < 0 || end < 0) return null;
+        if (start > length || end > length) {
+            start -= et.startOffset;
+            end -= et.startOffset;
+        }
+        if (start < 0 || end < 0 || start > length || end > length) return null;
+        return new int[]{start, end};
     }
 
     public static int[] normalizedSelectionRange(ExtractedText et) {
@@ -249,6 +310,8 @@ public class FunctionManager {
         }
         try {
             ExtractedText extractedText = ic.getExtractedText(new ExtractedTextRequest(), 0);
+            // A clipped selection might be longer than the extracted text. Never cut just its prefix.
+            if (windowSelection(extractedText) == null) return null;
             return selectedTextFromExtracted(extractedText);
         } catch (Throwable th2) {
             return null;
@@ -256,38 +319,19 @@ public class FunctionManager {
     }
 
     public static boolean deleteSelection(InputConnection ic) {
-        if (ic == null) {
+        return deleteSelection(ic, readSelectedText(ic));
+    }
+
+    private static boolean deleteSelection(InputConnection ic, String copied) {
+        if (ic == null || copied == null || copied.isEmpty()) return false;
+        try {
+            if (!copied.equals(readSelectedText(ic))) return false;
+            // commitText replaces the current selection in either direction. Never use
+            // deleteSurroundingText here: it excludes the selection and removes adjacent text.
+            return ic.commitText("", 1);
+        } catch (RuntimeException unavailable) {
             return false;
         }
-        boolean hasSelectedText = false;
-        try {
-            CharSequence selected = ic.getSelectedText(0);
-            hasSelectedText = selected != null && selected.length() > 0;
-        } catch (Throwable th) {
-        }
-        int[] range = null;
-        try {
-            range = normalizedSelectionRange(ic.getExtractedText(new ExtractedTextRequest(), 0));
-        } catch (Throwable th) {
-        }
-        try {
-            if (range != null && range[0] < range[1]) {
-                int min = range[0];
-                int max = range[1];
-                if (!ic.setSelection(min, max) && !hasSelectedText) {
-                    return false;
-                }
-                if (ic.commitText("", 1)) {
-                    return true;
-                }
-                return ic.deleteSurroundingText(max - min, 0);
-            }
-            if (hasSelectedText) {
-                return ic.commitText("", 1);
-            }
-        } catch (Throwable th2) {
-        }
-        return false;
     }
 
     public static void IMEPicker() {
@@ -295,7 +339,7 @@ public class FunctionManager {
         if (service == null) {
             return;
         }
-        ((InputMethodManager) service.getApplicationContext().getSystemService("input_method")).showInputMethodPicker();
+        ((InputMethodManager) service.getApplicationContext().getSystemService(Context.INPUT_METHOD_SERVICE)).showInputMethodPicker();
     }
 
     public static void MoveCursor() {
@@ -336,15 +380,7 @@ public class FunctionManager {
     }
 
     public static void OpenSwipeSettings() {
-        Context applicationContext;
-        Class<?> clsSwipeSettingsActivityClass;
-        ImeService service = KeyboardJni.getService();
-        if (service == null || (applicationContext = service.getApplicationContext()) == null || (clsSwipeSettingsActivityClass = swipeSettingsActivityClass()) == null) {
-            return;
-        }
-        Intent intent = new Intent(applicationContext, clsSwipeSettingsActivityClass);
-        intent.addFlags(268435456);
-        applicationContext.startActivity(intent);
+        RuntimeBootstrap.launchSettings(KeyboardJni.getService());
     }
 
     public static void ParaEnd() {
@@ -353,14 +389,7 @@ public class FunctionManager {
         if (service == null || (currentInputConnection = service.getCurrentInputConnection()) == null) {
             return;
         }
-        currentInputConnection.beginBatchEdit();
-        currentInputConnection.performContextMenuAction(R.id.selectAll);
-        ExtractedText extractedText = currentInputConnection.getExtractedText(new ExtractedTextRequest(), 0);
-        if (extractedText != null) {
-            int i = extractedText.selectionEnd;
-            currentInputConnection.setSelection(i, i);
-        }
-        currentInputConnection.endBatchEdit();
+        moveToTextEnd(currentInputConnection);
     }
 
     public static void ParaStart() {
@@ -375,7 +404,7 @@ public class FunctionManager {
     }
 
     public static void Paste() {
-        ExtractedText extractedText;
+        clearPasteUndo();
         ClipData primaryClip;
         ClipData.Item itemAt;
         CharSequence charSequenceCoerceToText;
@@ -385,7 +414,7 @@ public class FunctionManager {
             return;
         }
         if (!isTranslateBoxVisible()) {
-            ClipboardManager clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard");
+            ClipboardManager clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService(Context.CLIPBOARD_SERVICE);
             if (clipboardManager == null || (primaryClip = clipboardManager.getPrimaryClip()) == null || primaryClip.getItemCount() == 0 || (itemAt = primaryClip.getItemAt(0)) == null || (charSequenceCoerceToText = itemAt.coerceToText(service.getApplicationContext())) == null) {
                 return;
             }
@@ -410,32 +439,36 @@ public class FunctionManager {
         if (currentInputConnection == null) {
             return;
         }
-        currentInputConnection.beginBatchEdit();
-        EditorInfo currentInputEditorInfo = service.getCurrentInputEditorInfo();
-        if (currentInputEditorInfo == null || currentInputEditorInfo.packageName == null || !currentInputEditorInfo.packageName.equals("com.tencent.mm") || (extractedText = currentInputConnection.getExtractedText(new ExtractedTextRequest(), 0)) == null) {
-            sIsWeChatPaste = false;
-        } else {
-            ClipboardManager clipboardManager2 = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard");
-            ClipData primaryClip2 = clipboardManager2 != null ? clipboardManager2.getPrimaryClip() : null;
-            if (primaryClip2 == null || primaryClip2.getItemCount() == 0) {
-                sIsWeChatPaste = false;
-            } else {
-                ClipData.Item itemAt2 = primaryClip2.getItemAt(0);
-                CharSequence charSequenceCoerceToText2 = itemAt2 != null ? itemAt2.coerceToText(service.getApplicationContext()) : null;
-                if (charSequenceCoerceToText2 == null) {
-                    sIsWeChatPaste = false;
-                } else {
-                    sPasteStart = extractedText.selectionStart;
-                    sPasteLength = charSequenceCoerceToText2.length();
-                    sIsWeChatPaste = true;
-                }
-            }
+        boolean batched = currentInputConnection.beginBatchEdit();
+        try {
+            PasteUndo pending = preparePasteUndo(service, currentInputConnection);
+            if (currentInputConnection.performContextMenuAction(android.R.id.paste)) pasteUndo = pending;
+        } finally {
+            if (batched) currentInputConnection.endBatchEdit();
         }
-        currentInputConnection.performContextMenuAction(R.id.paste);
-        currentInputConnection.endBatchEdit();
+    }
+
+    private static PasteUndo preparePasteUndo(ImeService service, InputConnection ic) {
+        try {
+            EditorInfo info = service.getCurrentInputEditorInfo();
+            if (info == null || !"com.tencent.mm".equals(info.packageName)) return null;
+            ExtractedText et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+            int[] local = windowSelection(et);
+            if (local == null || local[0] != local[1]) return null;
+            Context context = service.getApplicationContext();
+            ClipboardManager cm = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
+            ClipData clip = cm != null ? cm.getPrimaryClip() : null;
+            if (clip == null || clip.getItemCount() == 0) return null;
+            CharSequence text = clip.getItemAt(0).coerceToText(context);
+            if (text == null || text.length() == 0) return null;
+            return new PasteUndo(ic, info.fieldId, et.startOffset + local[0], text.toString());
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
     }
 
     public static void PasteAll() {
+        clearPasteUndo();
         ClipData primaryClip;
         ClipData.Item itemAt;
         CharSequence charSequenceCoerceToText;
@@ -449,12 +482,12 @@ public class FunctionManager {
                 return;
             }
             currentInputConnection.beginBatchEdit();
-            currentInputConnection.performContextMenuAction(R.id.selectAll);
-            currentInputConnection.performContextMenuAction(R.id.paste);
+            currentInputConnection.performContextMenuAction(android.R.id.selectAll);
+            currentInputConnection.performContextMenuAction(android.R.id.paste);
             currentInputConnection.endBatchEdit();
             return;
         }
-        ClipboardManager clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard");
+        ClipboardManager clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService(Context.CLIPBOARD_SERVICE);
         if (clipboardManager == null || (primaryClip = clipboardManager.getPrimaryClip()) == null || primaryClip.getItemCount() == 0 || (itemAt = primaryClip.getItemAt(0)) == null || (charSequenceCoerceToText = itemAt.coerceToText(service.getApplicationContext())) == null) {
             return;
         }
@@ -470,7 +503,7 @@ public class FunctionManager {
         EditorInfo currentInputEditorInfo = service.getCurrentInputEditorInfo();
         if (currentInputEditorInfo == null || currentInputEditorInfo.packageName == null || !currentInputEditorInfo.packageName.equals("org.mozilla.firefox")) {
             currentInputConnection.beginBatchEdit();
-            currentInputConnection.performContextMenuAction(R.id.redo);
+            currentInputConnection.performContextMenuAction(android.R.id.redo);
             currentInputConnection.endBatchEdit();
         } else {
             long jUptimeMillis = SystemClock.uptimeMillis();
@@ -481,18 +514,11 @@ public class FunctionManager {
 
     public static void SelectAfter() {
         InputConnection currentInputConnection;
-        int length;
-        int i;
         ImeService service = KeyboardJni.getService();
         if (service == null || (currentInputConnection = service.getCurrentInputConnection()) == null) {
             return;
         }
-        currentInputConnection.beginBatchEdit();
-        ExtractedText extractedText = currentInputConnection.getExtractedText(new ExtractedTextRequest(), 0);
-        if (extractedText != null && extractedText.text != null && (length = extractedText.text.length()) > (i = extractedText.selectionStart)) {
-            currentInputConnection.setSelection(i, length);
-        }
-        currentInputConnection.endBatchEdit();
+        selectAfter(currentInputConnection);
     }
 
     public static void SelectAll() {
@@ -505,14 +531,14 @@ public class FunctionManager {
             InputConnection currentInputConnection = service.getCurrentInputConnection();
             if (currentInputConnection != null) {
                 currentInputConnection.beginBatchEdit();
-                currentInputConnection.performContextMenuAction(R.id.selectAll);
+                currentInputConnection.performContextMenuAction(android.R.id.selectAll);
                 currentInputConnection.endBatchEdit();
                 return;
             }
             return;
         }
         String untranslatedText = KeyboardJni.getKeyboardJni().getUntranslatedText();
-        if (untranslatedText == null || untranslatedText.length() == 0 || (clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService("clipboard")) == null) {
+        if (untranslatedText == null || untranslatedText.length() == 0 || (clipboardManager = (ClipboardManager) service.getApplicationContext().getSystemService(Context.CLIPBOARD_SERVICE)) == null) {
             return;
         }
         clipboardManager.setPrimaryClip(ClipData.newPlainText("translate", untranslatedText));
@@ -524,89 +550,34 @@ public class FunctionManager {
         if (service == null || (currentInputConnection = service.getCurrentInputConnection()) == null) {
             return;
         }
-        currentInputConnection.beginBatchEdit();
-        ExtractedText extractedText = currentInputConnection.getExtractedText(new ExtractedTextRequest(), 0);
-        if (extractedText != null && extractedText.selectionStart > 0) {
-            currentInputConnection.setSelection(0, extractedText.selectionStart);
-        }
-        currentInputConnection.endBatchEdit();
-    }
-
-    public static void ToggleSidebar() throws NumberFormatException {
-        SwipeManager.saveSwipeConfig("toolbar_enabled", "true".equals(SwipeManager.getConfigValue("toolbar_enabled")) ? "none" : "true");
-        InputViewRoot inputViewRootCustomToolbarInst = customToolbarInst();
-        if (inputViewRootCustomToolbarInst != null) {
-            customToolbarRebuild(inputViewRootCustomToolbarInst);
-        }
+        selectBefore(currentInputConnection);
     }
 
     public static void Undo() {
-        InputConnection currentInputConnection;
-        ExtractedText extractedText;
+        PasteUndo pending = pasteUndo;
+        clearPasteUndo();
         ImeService service = KeyboardJni.getService();
-        if (service == null || (currentInputConnection = service.getCurrentInputConnection()) == null) {
+        if (service == null) return;
+        InputConnection currentInputConnection = service.getCurrentInputConnection();
+        if (currentInputConnection == null) return;
+        if (pending != null && pending.matches(currentInputConnection, service.getCurrentInputEditorInfo())) {
+            boolean batched = currentInputConnection.beginBatchEdit();
+            try {
+                currentInputConnection.deleteSurroundingText(pending.length, 0);
+            } finally {
+                if (batched) currentInputConnection.endBatchEdit();
+            }
             return;
         }
-        if (sIsWeChatPaste && (extractedText = currentInputConnection.getExtractedText(new ExtractedTextRequest(), 0)) != null) {
-            int i = extractedText.selectionEnd;
-            int i2 = sPasteStart + sPasteLength;
-            if (i == i2) {
-                currentInputConnection.beginBatchEdit();
-                currentInputConnection.setSelection(i2, i2);
-                currentInputConnection.deleteSurroundingText(sPasteLength, 0);
-                currentInputConnection.endBatchEdit();
-                sIsWeChatPaste = false;
-                return;
-            }
-        }
-        sIsWeChatPaste = false;
         long jUptimeMillis = SystemClock.uptimeMillis();
         currentInputConnection.sendKeyEvent(new KeyEvent(jUptimeMillis, jUptimeMillis, 0, 54, 0, 4096));
         currentInputConnection.sendKeyEvent(new KeyEvent(jUptimeMillis, jUptimeMillis, 1, 54, 0, 4096));
     }
 
     private static void copyAllViaRead(ImeService imeService, InputConnection inputConnection) {
-        ClipboardManager clipboardManager;
-        String allText = readAllText(inputConnection);
-        if (allText == null || allText.length() == 0 || (clipboardManager = (ClipboardManager) imeService.getApplicationContext().getSystemService("clipboard")) == null) {
-            return;
-        }
-        clipboardManager.setPrimaryClip(ClipData.newPlainText("translate", allText));
-    }
-
-    private static InputViewRoot customToolbarInst() {
-        try {
-            return (InputViewRoot) Class.forName("swipe.CustomToolbar").getField("inst").get(null);
-        } catch (Throwable th) {
-            return null;
-        }
-    }
-
-    private static void customToolbarRebuild(InputViewRoot inputViewRoot) {
-        try {
-            Class.forName("swipe.CustomToolbar").getMethod("rebuild", InputViewRoot.class).invoke(null, inputViewRoot);
-        } catch (Throwable th) {
-        }
-    }
-
-    private static void cutAllViaRead(ImeService imeService, InputConnection inputConnection) {
-        String allText = readAllText(inputConnection);
-        if (allText == null || allText.length() == 0) {
-            return;
-        }
-        ClipboardManager clipboardManager = (ClipboardManager) imeService.getApplicationContext().getSystemService("clipboard");
-        if (clipboardManager != null) {
-            clipboardManager.setPrimaryClip(ClipData.newPlainText("translate", allText));
-        }
-        inputConnection.setSelection(0, allText.length());
-        inputConnection.commitText("", 1);
-        String allText2 = readAllText(inputConnection);
-        if (allText2 == null || allText2.length() == 0) {
-            return;
-        }
-        int length = allText2.length();
-        inputConnection.setSelection(0, 0);
-        inputConnection.deleteSurroundingText(0, length);
+        ClipboardManager clipboardManager = (ClipboardManager) imeService.getApplicationContext()
+                .getSystemService(Context.CLIPBOARD_SERVICE);
+        copyAllToClipboard(inputConnection, clipboardManager);
     }
 
     private static void executeAction(int i) throws NumberFormatException {
@@ -666,12 +637,9 @@ public class FunctionManager {
                 IMEPicker();
                 break;
             case 19:
-                ToggleSidebar();
-                break;
-            case 20:
                 OpenSwipeSettings();
                 break;
-            case 22:
+            case 21:
                 ImeService imeService = KeyboardJni.getService();
                 TextEditPanel.toggle(imeService != null ? imeService : null);
                 break;
@@ -697,12 +665,11 @@ public class FunctionManager {
     private static void executeSingleCustomCommand(String str, int i) {
         ImeService service;
         Context applicationContext;
-        InputConnection currentInputConnection;
-        ExtractedText extractedText;
         String strSubstring;
         InputConnection currentInputConnection2;
         String string;
-        if (str == null || str.length() == 0 || (service = KeyboardJni.getService()) == null || (applicationContext = service.getApplicationContext()) == null) {
+        if (str == null || str.isEmpty() || str.startsWith("ai:")
+                || (service = KeyboardJni.getService()) == null || (applicationContext = service.getApplicationContext()) == null) {
             return;
         }
         boolean z = false;
@@ -721,7 +688,7 @@ public class FunctionManager {
             if (string == null) {
                 return;
             }
-            if (!str.startsWith("ai:") && !str.startsWith("sh:") && !str.startsWith("text:")) {
+            if (!str.startsWith("sh:") && !str.startsWith("text:")) {
                 try {
                     string = Uri.encode(string);
                 } catch (Throwable th) {
@@ -808,51 +775,8 @@ public class FunctionManager {
             z = true;
         } else {
             if (!str.startsWith("sh:")) {
-                if (!str.startsWith("ai:")) {
-                    AppLauncher.launchUri(applicationContext, str, SwipeManager.getConfigValue(AppLaunchSettings.modeKey(i)));
-                    return;
-                }
-                String strSubstring5 = str.substring(3);
-                if (strSubstring5 == null || (currentInputConnection = service.getCurrentInputConnection()) == null || (extractedText = currentInputConnection.getExtractedText(new ExtractedTextRequest(), 0)) == null) {
-                    return;
-                }
-                AITask aITask = new AITask();
-                aITask.prompt = strSubstring5;
-                CharSequence selectedText2 = currentInputConnection.getSelectedText(0);
-                if (selectedText2 == null || selectedText2.toString() == null || selectedText2.toString().length() <= 0) {
-                    aITask.hadSel = false;
-                    CharSequence charSequence2 = extractedText.text;
-                    if (charSequence2 == null) {
-                        return;
-                    } else {
-                        aITask.text = charSequence2.toString();
-                    }
-                } else {
-                    aITask.hadSel = true;
-                    aITask.selStart = extractedText.selectionStart;
-                    aITask.selEnd = extractedText.selectionEnd;
-                    aITask.text = selectedText2.toString();
-                }
-                String str2 = aITask.text;
-                if (str2 == null || str2.length() <= 0) {
-                    return;
-                }
-                if (SwipeManager.getConfigValue("ai_clip_backup").equals("true")) {
-                    ((ClipboardManager) applicationContext.getSystemService("clipboard")).setPrimaryClip(ClipData.newPlainText("text", str2));
-                }
-                aITask.apiUrl = SwipeManager.getConfigValueOr("ai_api_url", SwipeManager.DEFAULT_AI_API_URL);
-                aITask.apiKey = SwipeManager.getConfigValue("ai_api_key");
-                aITask.model = SwipeManager.getConfigValueOr("ai_model", SwipeManager.DEFAULT_AI_MODEL);
-                String str3 = aITask.apiUrl;
-                String str4 = aITask.model;
-                if (str3 == null || str3.equals("none") || str3.isEmpty() || str4 == null || str4.equals("none") || str4.isEmpty()) {
-                    Toast.makeText(applicationContext, "请先在设置中配置 AI 接口地址和模型", 1).show();
-                    return;
-                } else {
-                    AiBusy.show(applicationContext);
-                    new Thread(aITask).start();
-                    return;
-                }
+                AppLauncher.launchUri(applicationContext, str, SwipeManager.getConfigValue(AppLaunchSettings.modeKey(i)));
+                return;
             }
             strSubstring = str.substring(3);
         }
@@ -942,38 +866,158 @@ public class FunctionManager {
         return "com.tencent.mm".equals(pkgName(imeService));
     }
 
-    private static String readAllText(InputConnection inputConnection) {
+    // Unlike normalizedSelectionRange, this must never clamp an unreadable selection.
+    // Restoring a guessed range after selectAll would move the user's cursor.
+    // Follow the ExtractedText contract for in-window positions. Only positions
+    // outside that window can use the existing nonstandard absolute fallback.
+    private static int[] absoluteSelection(InputConnection inputConnection) {
+        if (inputConnection == null) return null;
         try {
-            ExtractedText extractedText = inputConnection.getExtractedText(new ExtractedTextRequest(), 0);
-            if (extractedText != null && extractedText.text != null && extractedText.text.length() != 0) {
-                return extractedText.text.toString();
-            }
-        } catch (Throwable th) {
-        }
-        try {
-            CharSequence textBeforeCursor = inputConnection.getTextBeforeCursor(Integer.MAX_VALUE, 0);
-            CharSequence textAfterCursor = inputConnection.getTextAfterCursor(Integer.MAX_VALUE, 0);
-            StringBuilder sb = new StringBuilder();
-            if (textBeforeCursor != null) {
-                sb.append(textBeforeCursor);
-            }
-            if (textAfterCursor != null) {
-                sb.append(textAfterCursor);
-            }
-            if (sb.length() != 0) {
-                return sb.toString();
-            }
-            return null;
-        } catch (Throwable th2) {
+            ExtractedText et = inputConnection.getExtractedText(new ExtractedTextRequest(), 0);
+            int[] local = windowSelection(et);
+            return local == null ? null
+                    : new int[]{et.startOffset + local[0], et.startOffset + local[1]};
+        } catch (RuntimeException unavailable) {
             return null;
         }
     }
 
-    private static Class<?> swipeSettingsActivityClass() {
+    // Call only after selectAll, with a saved original selection. Confirm the
+    // candidate end after collapsing there so even a clipped prefix is rejected.
+    // The caller must restore the original selection or apply its final range.
+    private static String readConfirmedFullSelection(InputConnection inputConnection) {
         try {
-            return Class.forName("swipe.SwipeSettingsActivity");
-        } catch (Throwable th) {
+            CharSequence before = inputConnection.getTextBeforeCursor(1, 0);
+            CharSequence after = inputConnection.getTextAfterCursor(1, 0);
+            if (before == null || after == null || before.length() != 0 || after.length() != 0) {
+                return null;
+            }
+            CharSequence selected = null;
+            try {
+                selected = inputConnection.getSelectedText(0);
+            } catch (RuntimeException ignored) {
+            }
+            ExtractedText et = null;
+            try {
+                et = inputConnection.getExtractedText(new ExtractedTextRequest(), 0);
+            } catch (RuntimeException ignored) {
+            }
+            String text;
+            if (selected != null) {
+                text = selected.toString();
+            } else {
+                int[] local = windowSelection(et);
+                if (local == null || et.startOffset != 0 || Math.min(local[0], local[1]) != 0
+                        || Math.max(local[0], local[1]) != et.text.length()) return null;
+                text = et.text.toString();
+            }
+            int end = text.length();
+            if (!inputConnection.setSelection(end, end)) return null;
+            int[] atEnd = absoluteSelection(inputConnection);
+            if (atEnd == null || atEnd[0] != end || atEnd[1] != end) return null;
+            CharSequence remaining = inputConnection.getTextAfterCursor(1, 0);
+            return remaining != null && remaining.length() == 0 ? text : null;
+        } catch (RuntimeException unavailable) {
             return null;
         }
+    }
+
+    private static boolean restoreSelection(InputConnection inputConnection, int[] original) {
+        try {
+            return inputConnection.setSelection(original[0], original[1]);
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private static boolean endBatchEdit(InputConnection inputConnection, boolean batched) {
+        try {
+            if (batched) inputConnection.endBatchEdit();
+            return true;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    /** Reads the editor's full selection and restores the original absolute selection direction. */
+    public static String readAllText(InputConnection inputConnection) {
+        int[] original = absoluteSelection(inputConnection);
+        if (original == null) return null;
+        String text = null;
+        boolean batched = false;
+        boolean attempted = false;
+        boolean restored = false;
+        try {
+            batched = inputConnection.beginBatchEdit();
+            attempted = true;
+            if (inputConnection.performContextMenuAction(android.R.id.selectAll)) {
+                text = readConfirmedFullSelection(inputConnection);
+            }
+        } catch (RuntimeException unavailable) {
+            text = null;
+        } finally {
+            restored = !attempted || restoreSelection(inputConnection, original);
+            if (!endBatchEdit(inputConnection, batched)) restored = false;
+        }
+        return restored ? text : null;
+    }
+
+    public static boolean copyAllToClipboard(InputConnection inputConnection, ClipboardManager clipboard) {
+        if (clipboard == null) return false;
+        String text = readAllText(inputConnection);
+        if (text == null || text.isEmpty()) return false;
+        try {
+            clipboard.setPrimaryClip(ClipData.newPlainText("translate", text));
+            return true;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    public static boolean selectBefore(InputConnection inputConnection) {
+        int[] original = absoluteSelection(inputConnection);
+        if (original == null || original[0] <= 0) return false;
+        try {
+            if (inputConnection.setSelection(0, original[0])) return true;
+        } catch (RuntimeException unavailable) {
+        }
+        restoreSelection(inputConnection, original);
+        return false;
+    }
+
+    public static boolean selectAfter(InputConnection inputConnection) {
+        return selectToTextEnd(inputConnection, false);
+    }
+
+    public static boolean moveToTextEnd(InputConnection inputConnection) {
+        return selectToTextEnd(inputConnection, true);
+    }
+
+    private static boolean selectToTextEnd(InputConnection inputConnection, boolean collapse) {
+        int[] original = absoluteSelection(inputConnection);
+        if (original == null) return false;
+        boolean batched = false;
+        boolean attempted = false;
+        boolean changed = false;
+        try {
+            batched = inputConnection.beginBatchEdit();
+            attempted = true;
+            if (inputConnection.performContextMenuAction(android.R.id.selectAll)) {
+                String text = readConfirmedFullSelection(inputConnection);
+                if (text != null && original[0] <= text.length() && original[1] <= text.length()) {
+                    int end = text.length();
+                    changed = inputConnection.setSelection(collapse ? end : original[0], end);
+                }
+            }
+        } catch (RuntimeException unavailable) {
+            changed = false;
+        } finally {
+            if (attempted && !changed) restoreSelection(inputConnection, original);
+            if (!endBatchEdit(inputConnection, batched)) {
+                if (changed) restoreSelection(inputConnection, original);
+                changed = false;
+            }
+        }
+        return changed;
     }
 }

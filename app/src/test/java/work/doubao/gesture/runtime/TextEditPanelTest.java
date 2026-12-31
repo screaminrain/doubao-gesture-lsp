@@ -16,8 +16,12 @@ public class TextEditPanelTest {
         String code = new String(Files.readAllBytes(src), StandardCharsets.UTF_8);
         assertTrue(code.contains("\"openapp\", \"textedit\"}"));
         assertTrue(code.contains("\"打开应用\", \"文字编辑\"}"));
-        assertTrue(code.contains("public static final int ACTION_COUNT = 23;"));
-        assertTrue(code.contains("case 22:"));
+        assertTrue(swipe.FunctionManager.ACTION_COUNT == swipe.FunctionManager.DISPLAY_NAMES.length);
+        assertTrue(swipe.FunctionManager.getActionIndex("togglebar") == 0);
+        assertTrue(swipe.FunctionManager.getActionIndex("openswipe") == 19);
+        assertTrue(swipe.FunctionManager.getActionIndex("openapp") == 20);
+        assertTrue(swipe.FunctionManager.getActionIndex("文字编辑") == 21);
+        assertTrue(code.contains("case 21:"));
         assertTrue(code.contains("TextEditPanel.toggle("));
     }
 

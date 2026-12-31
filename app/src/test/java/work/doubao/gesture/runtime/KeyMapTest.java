@@ -104,4 +104,40 @@ public class KeyMapTest {
         assertFalse(KeyMap.isUpperCase(2));
     }
 
+    public static class FakeBoard {
+        int calls, board;
+        public int getCurrentKbdType() { calls++; return board; }
+    }
+
+    @Test public void mismatchProbesCoalesceWithinFrameButSwitchAndInvalidationRefresh() throws Exception {
+        FakeBoard board = new FakeBoard();
+        java.lang.reflect.Field cached = Bridge.class.getDeclaredField("cachedJni");
+        java.lang.reflect.Field method = Bridge.class.getDeclaredField("mGetCurrentKbdType");
+        cached.setAccessible(true);
+        method.setAccessible(true);
+        Object oldJni = cached.get(null), oldMethod = method.get(null);
+        long[] frame = {100};
+        android.view.View view = new android.view.View(org.robolectric.RuntimeEnvironment.getApplication()) {
+            @Override public long getDrawingTime() { return frame[0]; }
+        };
+        try {
+            cached.set(null, board);
+            method.set(null, FakeBoard.class.getMethod("getCurrentKbdType"));
+            for (int i = 0; i < 50; i++) assertEquals(0, Bridge.checkDrawBoard(view, 0, 4));
+            assertEquals(1, board.calls);
+            board.board = 1;
+            assertEquals(1, Bridge.checkDrawBoard(view, 0, 1));
+            assertEquals(1, Bridge.checkDrawBoard(view, 1, 4));
+            frame[0]++;
+            assertEquals(1, Bridge.checkDrawBoard(view, 1, 4));
+            Bridge.invalidateKbdType();
+            board.board = 11;
+            assertEquals(11, Bridge.checkDrawBoard(view, 1, 4));
+            assertEquals(5, board.calls);
+        } finally {
+            cached.set(null, oldJni);
+            method.set(null, oldMethod);
+            Bridge.invalidateKbdType();
+        }
+    }
 }

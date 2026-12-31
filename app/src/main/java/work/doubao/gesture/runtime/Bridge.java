@@ -16,7 +16,6 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import de.robv.android.xposed.XC_MethodHook;
@@ -30,8 +29,7 @@ import de.robv.android.xposed.XposedBridge;
 public final class Bridge {
     public static final String TAG = "DoubaoGesture";
 
-    private static final ConcurrentHashMap<String, String> CONFIG = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, int[]> COLOR_OVERRIDES = new ConcurrentHashMap<>();
+    private static volatile KeyboardConfig keyboard = new KeyboardConfig(java.util.Collections.emptyMap());
     private static final ThreadLocal<ArrayDeque<Boolean>> AFTER_STACK =
             ThreadLocal.withInitial(ArrayDeque::new);
 
@@ -55,7 +53,6 @@ public final class Bridge {
     private static volatile Method mHasPreedit;
     private static volatile int kbdTypeCache = -2;
     private static volatile long kbdTypeAt;
-    private static volatile boolean hasSwipeSymbols;
 
     private Bridge() {
     }
@@ -314,49 +311,44 @@ public final class Bridge {
         return swipeInProgress;
     }
 
-    public static void putConfig(String key, String value) {
-        if (key == null) return;
-        if (value == null || value.isEmpty() || "none".equals(value)) {
-            CONFIG.remove(key);
-        } else {
-            CONFIG.put(key, value);
-        }
-        if (key.startsWith("swipe_symbol_")) refreshSwipeSymbolFlag();
+    // Expose only identity to the separately loaded swipe runtime.
+    public static Object configToken() {
+        return keyboard;
     }
 
-    private static void refreshSwipeSymbolFlag() {
-        boolean found = false;
-        for (Map.Entry<String, String> entry : CONFIG.entrySet()) {
-            String key = entry.getKey();
-            if (!key.startsWith("swipe_symbol_")) continue;
-            if (key.startsWith("swipe_symbol_color_") || key.startsWith("swipe_symbol_offset_")
-                    || key.equals("swipe_symbol_size") || key.startsWith("swipe_symbol_size_")) continue;
-            String value = entry.getValue();
-            if (value != null && !value.isEmpty() && !"none".equals(value)) {
-                found = true;
-                break;
-            }
+    static KeyboardConfig keyboardConfig() {
+        return keyboard;
+    }
+
+    private static boolean configured(String value) {
+        return value != null && !value.isEmpty() && !"none".equals(value);
+    }
+
+    // Full loads must also discard keys that disappeared during backup restore.
+    public static synchronized void replaceConfig(Map<String, String> values) {
+        Map<String, String> next = new HashMap<>();
+        for (Map.Entry<String, String> e : values.entrySet()) {
+            if (e.getKey() != null && configured(e.getValue())) next.put(e.getKey(), e.getValue());
         }
-        hasSwipeSymbols = found;
+        keyboard = new KeyboardConfig(java.util.Collections.unmodifiableMap(next));
+    }
+
+    public static synchronized void putConfig(String key, String value) {
+        if (key == null) return;
+        String nextValue = configured(value) ? value : null;
+        if (java.util.Objects.equals(keyboard.values.get(key), nextValue)) return;
+        Map<String, String> next = new HashMap<>(keyboard.values);
+        if (nextValue == null) next.remove(key);
+        else next.put(key, nextValue);
+        keyboard = new KeyboardConfig(java.util.Collections.unmodifiableMap(next));
     }
 
     public static boolean hasSwipeSymbols() {
-        return hasSwipeSymbols;
+        return keyboard.symbols;
     }
 
     public static String getConfig(String key) {
-        String value = key == null ? null : CONFIG.get(key);
-        return value == null ? "none" : value;
-    }
-
-    public static void setColorOverride(String name, int light, int dark) {
-        if (name != null) {
-            COLOR_OVERRIDES.put(name, new int[]{light, dark});
-        }
-    }
-
-    public static Map<String, int[]> colorOverrides() {
-        return new HashMap<>(COLOR_OVERRIDES);
+        return keyboard.values.getOrDefault(key, "none");
     }
 
     // ---------------------------------------------------------------------
@@ -396,15 +388,42 @@ public final class Bridge {
      * draw reads the new native type instead of the previous board's.
      */
     public static void invalidateKbdType() {
+        probedFamilies = 0;
         kbdTypeCache = -2;
         kbdTypeAt = 0L;
     }
 
-    /** Forces a native board-type read; used at touch DOWN and after keyboard switches. */
+    private static java.lang.ref.WeakReference<android.view.View> probedView;
+    private static long probedFrame;
+    private static int probedBoard;
+    private static volatile int probedFamilies;
+
+    static int checkDrawBoard(android.view.View view, int cached, int family) {
+        long frame = view.getDrawingTime();
+        if (frame <= 0 || cached < 0) return refreshKbdType();
+        if (probedView == null || probedView.get() != view) {
+            probedView = new java.lang.ref.WeakReference<>(view);
+            probedFamilies = 0;
+        }
+        if (frame != probedFrame || cached != probedBoard) {
+            probedFrame = frame;
+            probedBoard = cached;
+            probedFamilies = 0;
+        }
+        if ((probedFamilies & family) != 0) return cached;
+        int fresh = refreshKbdType();
+        if (fresh == cached) probedFamilies |= family;
+        else probedFamilies = 0;
+        return fresh;
+    }
+
+    /** Forces a native board-type read after keyboard switches. */
     public static int refreshKbdType() {
         try {
             Object jni = keyboardJni();
             if (jni == null || mGetCurrentKbdType == null) return -1;
+            PerformanceDiagnostics.Session session = PerformanceDiagnostics.active;
+            if (session != null) session.boardRead();
             Object value = mGetCurrentKbdType.invoke(jni);
             int type = value instanceof Integer ? (Integer) value : -1;
             kbdTypeCache = type;
@@ -498,8 +517,14 @@ public final class Bridge {
             }
             Object connection = getIc.invoke(service);
             if (!(connection instanceof InputConnection)) return false;
-            ExtractedText extracted = ((InputConnection) connection)
-                    .getExtractedText(new ExtractedTextRequest(), 0);
+            PerformanceDiagnostics.Session session = PerformanceDiagnostics.active;
+            long startNs = session == null ? 0 : System.nanoTime();
+            ExtractedText extracted;
+            try {
+                extracted = ((InputConnection) connection).getExtractedText(new ExtractedTextRequest(), 0);
+            } finally {
+                if (session != null) session.selection(System.nanoTime() - startNs);
+            }
             if (extracted == null || extracted.text == null) return false;
             int start = extracted.selectionStart;
             int end = extracted.selectionEnd;

@@ -7,150 +7,125 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
-import android.view.inputmethod.ExtractedText;
-import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import com.bytedance.android.doubaoime.ImeService;
 import com.bytedance.android.doubaoime.KeyboardJni;
 
-/* Decompiled from the original swipe.dex. */
 public class MoveSelectOverlay extends View {
-    private float lastX;
-    private float lastY;
     public boolean selectMode;
     private float thresholdLR;
     private float thresholdUD;
-    private boolean multiTouchCancelled;
-    private static final int MOVE_STEP_INTERVAL_MS = 60;
-    private long lastStepUptime;
+    private final MoveStepper stepper = new MoveStepper();
+    private InputConnection gestureEditor, selectionEditor;
 
     public MoveSelectOverlay(Context context) {
         super(context);
-    }
-
-    public void MoveSelectStep(int i) {
-        long now = SystemClock.uptimeMillis();
-        if (now - lastStepUptime < MOVE_STEP_INTERVAL_MS) {
-            return;
-        }
-        lastStepUptime = now;
-        InputConnection currentInputConnection;
-        ImeService service = KeyboardJni.getService();
-        if (service == null || (currentInputConnection = service.getCurrentInputConnection()) == null) {
-            return;
-        }
-        int i2 = i == 0 ? 19 : i == 1 ? 20 : i == 2 ? 21 : 22;
-        if (this.selectMode) {
-            // Hold SHIFT down across the gesture so consecutive steps extend
-            // the same selection instead of collapsing it each step.
-            currentInputConnection.sendKeyEvent(new KeyEvent(now, now, 0, 59, 0, 0, -1, 59, 6));
-            sendDirectionalKey(currentInputConnection, i2, true);
-        } else {
-            sendDirectionalKey(currentInputConnection, i2, false);
-        }
-    }
-
-    public void endSelectMode() {
-        if (!this.selectMode) {
-            return;
-        }
-        try {
-            ImeService service = KeyboardJni.getService();
-            InputConnection ic = service == null ? null : service.getCurrentInputConnection();
-            if (ic != null) {
-                long now = SystemClock.uptimeMillis();
-                ic.sendKeyEvent(new KeyEvent(now, now, 1, 59, 0, 0, -1, 59, 6));
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private static void sendDirectionalKey(InputConnection ic, int keyCode, boolean metaShift) {
-        int meta = metaShift ? 1 : 0; // META_SHIFT_ON
-        long now = SystemClock.uptimeMillis();
-        ic.sendKeyEvent(new KeyEvent(now, now, 0, keyCode, 0, meta, -1, keyCode, 6));
-        ic.sendKeyEvent(new KeyEvent(now, now, 1, keyCode, 0, meta, -1, keyCode, 6));
+        // Older callers start with MoveSelectStep or stepByDelta without a DOWN event.
+        stepper.reset(0, 0, SwipeManager.getConfigValue("move_speed"), SystemClock.uptimeMillis());
     }
 
     public void LastMoveReset(float x, float y) {
-        this.lastX = x;
-        this.lastY = y;
+        endSelectMode();
+        stepper.reset(x, y, SwipeManager.getConfigValue("move_speed"), SystemClock.uptimeMillis());
+    }
+
+    public void dragTo(float x, float y, float thresholdUdPx, float thresholdLrPx) {
+        sendSteps(stepper.dragTo(x, y, thresholdUdPx, thresholdLrPx, SystemClock.uptimeMillis()));
     }
 
     public void stepByDelta(float dx, float dy, float thresholdUdPx, float thresholdLrPx) {
-        if (Math.abs(dx) >= Math.abs(dy)) {
-            if (Math.abs(dx) < thresholdLrPx) return;
-            MoveSelectStep(dx > 0 ? 3 : 2);
-        } else {
-            if (Math.abs(dy) < thresholdUdPx) return;
-            MoveSelectStep(dy > 0 ? 1 : 0);
+        sendSteps(stepper.byDelta(dx, dy, thresholdUdPx, thresholdLrPx, SystemClock.uptimeMillis()));
+    }
+
+    public void MoveSelectStep(int direction) {
+        sendSteps(stepper.singleStep(direction, SystemClock.uptimeMillis()));
+    }
+
+    InputConnection currentInputConnection() {
+        ImeService service = KeyboardJni.getService();
+        return service == null ? null : service.getCurrentInputConnection();
+    }
+
+    private void sendSteps(int count) {
+        if (count == 0) return;
+        InputConnection ic = currentInputConnection();
+        if (ic == null || (gestureEditor != null && gestureEditor != ic)) {
+            endSelectMode();
+            return;
+        }
+        gestureEditor = ic;
+        int keyCode = switch (stepper.direction) {
+            case 0 -> KeyEvent.KEYCODE_DPAD_UP;
+            case 1 -> KeyEvent.KEYCODE_DPAD_DOWN;
+            case 2 -> KeyEvent.KEYCODE_DPAD_LEFT;
+            default -> KeyEvent.KEYCODE_DPAD_RIGHT;
+        };
+        // Hold SHIFT across consecutive steps so the selection keeps its original anchor.
+        if (selectMode && selectionEditor == null) {
+            selectionEditor = ic;
+            sendKey(ic, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, 0);
+        }
+        int meta = selectMode ? KeyEvent.META_SHIFT_ON : 0;
+        for (int i = 0; i < count; i++) {
+            sendKey(ic, KeyEvent.ACTION_DOWN, keyCode, meta);
+            sendKey(ic, KeyEvent.ACTION_UP, keyCode, meta);
         }
     }
 
-    @Override // android.view.View
-    public boolean onTouchEvent(MotionEvent motionEvent) {
-        ViewParent parent;
-        int actionMasked = motionEvent.getActionMasked();
-        float x = motionEvent.getX();
-        float y = motionEvent.getY();
-        if (actionMasked == 5) {
-            this.multiTouchCancelled = true;
+    private static void sendKey(InputConnection ic, int action, int keyCode, int meta) {
+        long now = SystemClock.uptimeMillis();
+        ic.sendKeyEvent(new KeyEvent(now, now, action, keyCode, 0, meta, -1, keyCode, 6));
+    }
+
+    public void endSelectMode() {
+        stepper.stop();
+        gestureEditor = null;
+        InputConnection ic = selectionEditor;
+        selectionEditor = null;
+        if (ic == null) return;
+        try {
+            sendKey(ic, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SHIFT_LEFT, 0);
+        } catch (Throwable ignored) {
+            // The editor may already have disconnected during teardown.
         }
-        if (actionMasked == 0) {
-            this.multiTouchCancelled = false;
-            if (SwipeManager.getConfigValue("move_threshold_ud").equals("none")) {
-                this.thresholdUD = 25.0f;
-            } else {
-                try {
-                    this.thresholdUD = Integer.parseInt(SwipeManager.getConfigValue("move_threshold_ud"));
-                } catch (NumberFormatException e) {
-                    this.thresholdUD = 25.0f;
-                }
-            }
-            if (SwipeManager.getConfigValue("move_threshold_lr").equals("none")) {
-                this.thresholdLR = 15.0f;
-            } else {
-                try {
-                    this.thresholdLR = Integer.parseInt(SwipeManager.getConfigValue("move_threshold_lr"));
-                } catch (NumberFormatException e2) {
-                    this.thresholdLR = 15.0f;
-                }
-            }
-            this.lastX = x;
-            this.lastY = y;
-            return true;
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        endSelectMode();
+        super.onDetachedFromWindow();
+    }
+
+    private static float threshold(String key, float fallback) {
+        String raw = SwipeManager.getConfigValue(key);
+        if (raw == null || "none".equals(raw)) return fallback;
+        try {
+            float value = Float.parseFloat(raw);
+            return Float.isFinite(value) ? Math.max(1f, value) : fallback;
+        } catch (NumberFormatException ignored) {
+            return fallback;
         }
-        int i = 2;
-        if (actionMasked != 2) {
-            if (actionMasked == 1 || actionMasked == 3) {
+    }
+
+    @Override public boolean onTouchEvent(MotionEvent event) {
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                thresholdUD = threshold("move_threshold_ud", 25f);
+                thresholdLR = threshold("move_threshold_lr", 15f);
+                LastMoveReset(event.getX(), event.getY());
+                break;
+            case MotionEvent.ACTION_MOVE:
+                dragTo(event.getX(), event.getY(), thresholdUD, thresholdLR);
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
                 endSelectMode();
-                if ((parent = getParent()) != null) {
-                    ((ViewGroup) parent).removeView(this);
-                }
-            }
-            return true;
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                endSelectMode();
+                ViewParent parent = getParent();
+                if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(this);
+                break;
         }
-        if (this.multiTouchCancelled) return true;
-        float f = x - this.lastX;
-        float f2 = y - this.lastY;
-        float fAbs = Math.abs(f);
-        float fAbs2 = Math.abs(f2);
-        if (fAbs >= fAbs2) {
-            if (fAbs <= this.thresholdLR) {
-                return true;
-            }
-            if (f > 0.0f) {
-                i = 3;
-            }
-        } else {
-            if (fAbs2 <= this.thresholdUD) {
-                return true;
-            }
-            i = f2 <= 0.0f ? 0 : 1;
-        }
-        MoveSelectStep(i);
-        this.lastX = x;
-        this.lastY = y;
         return true;
     }
 }

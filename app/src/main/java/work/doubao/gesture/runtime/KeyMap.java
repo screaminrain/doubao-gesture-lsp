@@ -9,11 +9,15 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Pure-Java replacement for the donor's native ButtonBase::PaintText capture.
  * KeyboardView.drawText() exposes the actual key captions and rectangles; we
- * retain the largest rectangle for each caption per keyboard type.
+ * retain the newest rectangle for each caption. Publish immutable entries
+ * so taps and symbol draws can scan the small board without iterator churn.
  */
 public final class KeyMap {
-    private static final ConcurrentHashMap<Integer, ConcurrentHashMap<String, Rect>> KEYS =
-            new ConcurrentHashMap<>();
+    private static final Map<Integer, Entry[]> KEYS = new ConcurrentHashMap<>();
+    private static final String[] LETTERS = new String[26];
+    static {
+        for (int i = 0; i < LETTERS.length; i++) LETTERS[i] = String.valueOf((char) ('a' + i));
+    }
 
     private KeyMap() {
     }
@@ -29,42 +33,45 @@ public final class KeyMap {
     public static void record(int kbdType, String text, Rect rect, int viewWidth, int viewHeight) {
         if (!isSupportedBoard(kbdType) || text == null || rect == null) return;
         String trimmed = text.trim();
+        int code = keycodeForText(trimmed);
+        if (isMainKey(kbdType, code, trimmed.length())) {
+            recordMain(kbdType, trimmed, code, rect, viewWidth, viewHeight);
+        }
+    }
+
+    static void recordMain(int kbdType, String trimmed, int code, Rect rect, int viewWidth, int viewHeight) {
         if (kbdType == 0 || kbdType == 2 || kbdType == 7) {
             if (trimmed.length() == 1 && trimmed.charAt(0) >= 'A' && trimmed.charAt(0) <= 'Z') {
-                UPPER_CASE.put(kbdType, Boolean.TRUE);
+                if (!isUpperCase(kbdType)) UPPER_CASE.put(kbdType, Boolean.TRUE);
             } else if (trimmed.length() == 1 && trimmed.charAt(0) >= 'a' && trimmed.charAt(0) <= 'z') {
-                UPPER_CASE.put(kbdType, Boolean.FALSE);
+                if (isUpperCase(kbdType)) UPPER_CASE.put(kbdType, Boolean.FALSE);
             }
         }
-        String normalized = normalizeCaption(text);
-        if (!isMainCaption(kbdType, normalized)) return;
-        int code = keycodeForText(normalized);
-        if (code == 0 || rect.width() < 12 || rect.height() < 12) return;
+        if (rect.width() < 12 || rect.height() < 12) return;
         if (viewWidth > 0 && viewHeight > 0) {
             // Small secondary captions drawn inside a key are not key rectangles.
             if (rect.width() < viewWidth * 0.035f || rect.height() < viewHeight * 0.07f) {
                 return;
             }
         }
-        ConcurrentHashMap<String, Rect> map = KEYS.computeIfAbsent(kbdType,
-                ignored -> new ConcurrentHashMap<>());
-        Rect old = map.get(normalized);
-        if (old != null && old.equals(rect)) return;
-        Rect copy = new Rect(rect);
-        // Always keep the newest rectangle.  Keyboard views can be recreated
-        // or resized after a commit; retaining an older, larger rectangle made
-        // gestures and labels vanish after the first successful swipe.
-        map.put(normalized, copy);
-        RuntimeBootstrap.publishThemeKey(kbdType, normalized, copy);
+        Entry[] board = KEYS.get(kbdType);
+        if (board != null && board[code] != null && board[code].rect.equals(rect)) return;
+        // Geometry changes are uncommon. Only copy on a real layout change.
+        synchronized (KEYS) {
+            board = KEYS.get(kbdType);
+            Entry[] next = board == null ? new Entry['Z' + 1] : board.clone();
+            next[code] = new Entry(code, new Rect(rect));
+            KEYS.put(kbdType, next);
+            RuntimeBootstrap.publishThemeKey(kbdType, normalizeCaption(trimmed), next[code].rect);
+        }
     }
 
     public static int lookup(int kbdType, int x, int y) {
-        ConcurrentHashMap<String, Rect> map = KEYS.get(kbdType);
-        if (map == null) return 0;
-        for (Map.Entry<String, Rect> entry : map.entrySet()) {
-            if (entry.getValue().contains(x, y)) {
-                return keycodeForText(entry.getKey());
-            }
+        Entry[] board = KEYS.get(kbdType);
+        if (board == null) return 0;
+        for (int i = '0'; i < board.length; i++) {
+            Entry e = board[i];
+            if (e != null && e.rect.contains(x, y)) return e.code;
         }
         return 0;
     }
@@ -83,7 +90,7 @@ public final class KeyMap {
     /** Returns the key whose main-caption rectangle owns the supplied point. */
     public static int ownerAt(int kbdType, int x, int y) {
         Entry owner = nearestEntry(kbdType, x, y);
-        return owner == null ? 0 : keycodeForText(owner.getKey());
+        return owner == null ? 0 : owner.code;
     }
 
     /** Returns a copy of the owning main-caption rectangle, or null. */
@@ -92,62 +99,49 @@ public final class KeyMap {
         return owner == null ? null : new Rect(owner.rect);
     }
 
-    private static Entry nearestEntry(int kbdType, int x, int y) {
-        ConcurrentHashMap<String, Rect> map = KEYS.get(kbdType);
-        if (map == null || map.isEmpty()) return null;
-        Rect best = null;
-        String bestKey = null;
+    static Entry nearestEntry(int kbdType, int x, int y) {
+        Entry[] board = KEYS.get(kbdType);
+        if (board == null) return null;
+        Entry best = null;
         long bestDistance = Long.MAX_VALUE;
-        for (Map.Entry<String, Rect> entry : map.entrySet()) {
-            Rect rect = entry.getValue();
-            if (rect.contains(x, y)) {
-                return new Entry(entry.getKey(), rect);
-            }
+        for (int i = '0'; i < board.length; i++) {
+            Entry e = board[i];
+            if (e == null) continue;
+            Rect rect = e.rect;
+            if (rect.contains(x, y)) return e;
             long dx = (long) rect.centerX() - x;
             long dy = (long) rect.centerY() - y;
             long distance = dx * dx + dy * dy;
             if (distance < bestDistance) {
                 bestDistance = distance;
-                best = rect;
-                bestKey = entry.getKey();
+                best = e;
             }
         }
-        if (best != null) {
-            long reach = Math.max(best.width(), best.height());
-            if (bestDistance <= reach * reach) return new Entry(bestKey, best);
-        }
-        return null;
+        if (best == null) return null;
+        long reach = Math.max(best.rect.width(), best.rect.height());
+        return bestDistance <= reach * reach ? best : null;
     }
 
-    private static final class Entry {
-        final String key;
-        final Rect rect;
-
-        Entry(String key, Rect rect) {
-            this.key = key;
+    static final class Entry {
+        final int code;
+        final Rect rect; // read only, never expose outside the runtime
+        Entry(int code, Rect rect) {
+            this.code = code;
             this.rect = rect;
-        }
-
-        String getKey() {
-            return key;
         }
     }
 
     public static boolean isMainCaption(int kbdType, String text) {
-        String normalized = normalizeCaption(text);
-        if (normalized == null || normalized.isEmpty()) return false;
-        if (kbdType == 0 || kbdType == 2 || kbdType == 7) {
-            if (normalized.length() != 1) return false;
-            char c = normalized.charAt(0);
-            return c >= 'a' && c <= 'z';
-        }
-        if (kbdType == 11) {
-            if (normalized.length() != 1) return false;
-            char c = normalized.charAt(0);
-            return c >= '0' && c <= '9';
-        }
-        // T9 pinyin board (type 1): @# and the eight letter groups.
-        return normalized.length() > 1 && keycodeForText(normalized) != 0;
+        if (text == null) return false;
+        String trimmed = text.trim();
+        return isMainKey(kbdType, keycodeForText(trimmed), trimmed.length());
+    }
+
+    static boolean isMainKey(int board, int code, int length) {
+        if (code == 0) return false;
+        if (board == 1) return length > 1; // T9 groups, never their digit badges
+        if (board == 11) return length == 1 && code <= '9';
+        return (board == 0 || board == 2 || board == 7) && code >= 'A';
     }
 
     public static String normalizeCaption(String raw) {
@@ -155,7 +149,7 @@ public final class KeyMap {
         String text = raw.trim();
         if (text.length() == 1) {
             char c = text.charAt(0);
-            if (c >= 'A' && c <= 'Z') return String.valueOf((char) (c - 'A' + 'a'));
+            if (c >= 'A' && c <= 'Z') return LETTERS[c - 'A'];
             return text;
         }
         String upper = text.toUpperCase(Locale.ROOT);
@@ -199,7 +193,4 @@ public final class KeyMap {
         }
     }
 
-    private static long area(Rect rect) {
-        return (long) rect.width() * (long) rect.height();
-    }
 }

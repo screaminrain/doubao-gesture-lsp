@@ -22,6 +22,7 @@ import android.widget.TableRow;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -41,6 +42,8 @@ import java.util.Map;
  */
 public final class SettingsAugment {
     private static final String PREFS = "swipe_preferences";
+    private static final String MOVE_SPEED = "move_speed";
+    private static final String DEFAULT_MOVE_SPEED = "fine";
     private static final String FORMAT = "doubao-swipe-backup";
     private static final int VERSION = 1;
     private static final int REQ_EXPORT = 0x4745;
@@ -106,7 +109,7 @@ public final class SettingsAugment {
             card.addView(title);
 
             TextView hint = new TextView(context);
-            hint.setText("备份 9 键 / 26 键的下滑动作、自定义指令、标签和上滑符号配置；不包含外观特效或账号密钥。");
+            hint.setText("备份 9 键和 26 键的下滑动作、滑选阈值和速度、自定义指令、标签和上滑符号。恢复会替换现有手势配置。");
             hint.setTextColor(Color.rgb(108, 116, 128));
             hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
             hint.setLineSpacing(dp(context, 2), 1f);
@@ -337,15 +340,23 @@ public final class SettingsAugment {
         return true;
     }
 
+    static JSONObject exportValues(SharedPreferences prefs) throws JSONException {
+        JSONObject values = new JSONObject();
+        for (Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+            if (!isSwipeKey(entry.getKey()) || !(entry.getValue() instanceof String)) continue;
+            values.put(entry.getKey(), (String) entry.getValue());
+        }
+        if (values.length() == 0) throw new IllegalArgumentException("没有可备份的手势配置");
+        // The default is normally absent in preferences. Its presence in a backup is explicit.
+        if (!validMoveSpeed(values.opt(MOVE_SPEED))) values.put(MOVE_SPEED, DEFAULT_MOVE_SPEED);
+        return values;
+    }
+
     private static void exportTo(Activity activity, Uri uri) {
         try {
-            JSONObject values = new JSONObject();
-            SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            for (Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
-                if (!isSwipeKey(entry.getKey()) || !(entry.getValue() instanceof String)) continue;
-                values.put(entry.getKey(), (String) entry.getValue());
-            }
+            JSONObject values = exportValues(activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE));
             JSONObject root = new JSONObject();
+            root.put("includesMoveThresholds", true);
             root.put("format", FORMAT);
             root.put("version", VERSION);
             root.put("exportedAt", new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(new Date()));
@@ -390,21 +401,7 @@ public final class SettingsAugment {
             if (values == null) throw new IllegalArgumentException("备份内容为空");
 
             SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            SharedPreferences.Editor editor = prefs.edit();
-            for (String key : prefs.getAll().keySet()) {
-                if (isSwipeKey(key)) editor.remove(key);
-            }
-            int applied = 0;
-            java.util.Iterator<String> keys = values.keys();
-            while (keys.hasNext()) {
-                String key = keys.next();
-                if (!isSwipeKey(key)) continue;
-                Object value = values.opt(key);
-                if (!(value instanceof String)) continue;
-                editor.putString(key, (String) value);
-                applied++;
-            }
-            if (!editor.commit()) throw new IllegalStateException("写入配置失败");
+            int applied = restoreValues(prefs, values, root.optBoolean("includesMoveThresholds", false));
             RuntimeBootstrap.reloadSwipeConfig();
             toast(activity, "已恢复 " + applied + " 项配置");
             // Rebuild the settings page so every restored value is visible.
@@ -415,16 +412,62 @@ public final class SettingsAugment {
         }
     }
 
+    static int restoreValues(SharedPreferences prefs, JSONObject values, boolean includesMoveThresholds) {
+        // Validate the complete replacement before staging any changes.
+        Map<String, String> next = new java.util.HashMap<>();
+        java.util.Iterator<String> keys = values.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            Object value = values.opt(key);
+            if (!isSwipeKey(key) || !(value instanceof String) || ((String) value).isEmpty()
+                    || "none".equals(value)) {
+                throw new IllegalArgumentException("备份包含无法识别的配置");
+            }
+            if (MOVE_SPEED.equals(key) && !validMoveSpeed(value)) {
+                throw new IllegalArgumentException("滑选速度无效");
+            }
+            if (moveThreshold(key) || "swipe_down_threshold".equals(key)) {
+                try {
+                    if (!Float.isFinite(Float.parseFloat((String) value))) throw new NumberFormatException();
+                } catch (NumberFormatException invalid) {
+                    throw new IllegalArgumentException("滑动阈值无效");
+                }
+            }
+            next.put(key, (String) value);
+        }
+        if (next.isEmpty()) throw new IllegalArgumentException("备份中没有手势配置");
+        SharedPreferences.Editor editor = prefs.edit();
+        for (String key : prefs.getAll().keySet()) {
+            // Older backups can include thresholds without speed. Only an explicit value replaces it.
+            if (MOVE_SPEED.equals(key)) continue;
+            if (isSwipeKey(key) && (includesMoveThresholds || !moveThreshold(key))) editor.remove(key);
+        }
+        for (Map.Entry<String, String> entry : next.entrySet()) {
+            editor.putString(entry.getKey(), entry.getValue());
+        }
+        if (!editor.commit()) throw new IllegalStateException("写入配置失败");
+        return next.size();
+    }
+
+    private static boolean validMoveSpeed(Object speed) {
+        return DEFAULT_MOVE_SPEED.equals(speed) || "normal".equals(speed)
+                || "fast".equals(speed) || "adaptive".equals(speed);
+    }
+
+    private static boolean moveThreshold(String key) {
+        return "move_threshold_lr".equals(key) || "move_threshold_ud".equals(key);
+    }
+
     static boolean isSwipeKey(String key) {
         if (key == null || key.isEmpty()) return false;
-        if ("swipe_down_threshold".equals(key) || "show_swipe_label".equals(key)
+        if (MOVE_SPEED.equals(key) || moveThreshold(key) || "swipe_down_threshold".equals(key) || "show_swipe_label".equals(key)
                 || "number_symbol_bar_enabled".equals(key)) {
             return true;
         }
-        if (key.startsWith("label_") || key.startsWith("swipe_symbol_")
-                || key.startsWith("swipe_custom_command_") || key.startsWith("swipe_label_")
-                || key.startsWith("swipe_open_app_")) {
-            return true;
+        if (key.matches("swipe_(label|symbol)_(offset_[xy]|size|color_(light|dark))")) return true;
+        if (key.indexOf('_') >= 0) {
+            if (!key.matches("(label|swipe_custom_command|swipe_open_app_(pkg|act|mode)|swipe_symbol(_display)?|swipe_(label|symbol)_(offset_[xy]|size|color_(light|dark)))_[0-9]{2}")) return false;
+            key = key.substring(key.lastIndexOf('_') + 1);
         }
         try {
             int code = Integer.parseInt(key);

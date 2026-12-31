@@ -1,11 +1,8 @@
 package swipe;
 
-import android.content.Context;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.File;
 import java.util.List;
 
 import work.doubao.gesture.runtime.Bridge;
@@ -43,9 +40,9 @@ public final class NativeManager {
         Bridge.putConfig(key, value);
     }
 
-    public static void setColorOverride(String name, int light, int dark) {
-        Bridge.setColorOverride(name, light, dark);
-    }
+    // These historical preferences have no effect in the current runtime.
+    public static void setColorOverride(String name, int light, int dark) {}
+    public static void setClipboardCountLimit(int limit) {}
 
     public static void setTranslateBoxCursorSurroundText(String before, String after) {
         Bridge.setTranslateCursorText(before, after);
@@ -53,16 +50,6 @@ public final class NativeManager {
 
     public static void appendLog(String text) {
         Bridge.log("[donor] " + text);
-    }
-
-    public static String getLogPath() {
-        Context context = Bridge.context();
-        if (context == null) return "";
-        return new File(context.getFilesDir(), "doubao_gesture.log").getAbsolutePath();
-    }
-
-    public static void notifyKeyboardRebuilt() {
-        Bridge.resetCurrentKeycode();
     }
 
     // ---------------------------------------------------------------------
@@ -80,17 +67,6 @@ public final class NativeManager {
         if (jni == null) return -1;
         try {
             Object value = jni.getClass().getMethod("getClipboardHistoryCount").invoke(jni);
-            return value instanceof Integer ? (Integer) value : -1;
-        } catch (Throwable ignored) {
-            return -1;
-        }
-    }
-
-    public static int clipEngineClear() {
-        Object jni = Bridge.keyboardJni();
-        if (jni == null) return -1;
-        try {
-            Object value = jni.getClass().getMethod("clearClipboardHistory").invoke(jni);
             return value instanceof Integer ? (Integer) value : -1;
         } catch (Throwable ignored) {
             return -1;
@@ -146,9 +122,6 @@ public final class NativeManager {
         } catch (Throwable ignored) {
             return new long[0];
         }
-    }
-
-    public static void onNativeClipAdded() {
     }
 
     public static void invalidateClipSearchSnapshot() {
@@ -235,20 +208,12 @@ public final class NativeManager {
     // ---------------------------------------------------------------------
     // User dictionary bridge: official app's own dictionary is left untouched.
     // ---------------------------------------------------------------------
-    public static int getUserDictCount() {
-        return 0;
-    }
-
     public static String getUserDictInfo() {
         return "{}";
     }
 
     public static String getUserDictStats(int days, int all) {
         return "{}";
-    }
-
-    public static String getUserDictEntryAt(int index, int unused) {
-        return "";
     }
 
     public static String getUserDictPage(int offset, int limit, int sort, int order,

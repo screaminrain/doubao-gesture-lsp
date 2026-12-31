@@ -1,24 +1,15 @@
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
-$version = '2.1.56'
-# AGP refuses non-ASCII project paths and Robolectric cannot execute tests
-# from them on this machine.  When launched from the Chinese desktop source
-# directory, mirror the sources to an ASCII build directory, run the real
-# release there, then copy the signed artifacts back into this project's dist.
-if ($project -match '[^\x00-\x7F]') {
-    $mirror = 'D:\DSH-gongzuo\DoubaoGestureLSP'
-    Write-Host "Non-ASCII project path detected; building from ASCII mirror: $mirror"
-    robocopy $project $mirror /MIR /XD build .gradle dist __pycache__ /NFL /NDL /NJH /NJS /NP | Out-Null
-    if ($LASTEXITCODE -ge 8) { throw 'Failed to mirror sources to ASCII build directory' }
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $mirror 'tools\sign-release.ps1')
-    if ($LASTEXITCODE -ne 0) { throw 'Release build failed in ASCII mirror' }
-    $dist = Join-Path $project 'dist'
-    New-Item -ItemType Directory -Force $dist | Out-Null
-    Get-ChildItem -LiteralPath $dist -File -ErrorAction SilentlyContinue | Remove-Item -Force
-    robocopy (Join-Path $mirror 'dist') $dist "DoubaoGestureLSP-$version*" /NFL /NDL /NJH /NJS /NP | Out-Null
-    if ($LASTEXITCODE -ge 8) { throw 'Failed to copy release artifacts back' }
-    Get-ChildItem -LiteralPath $dist -Filter "DoubaoGestureLSP-$version*" | Select-Object Name, Length
-    exit 0
+$gradleText = Get-Content -LiteralPath (Join-Path $project 'app/build.gradle') -Raw -Encoding UTF8
+if ($gradleText -notmatch "versionName +'([^']+)'") { throw 'versionName not found' }
+$version = $Matches[1]
+# Build in a fresh ASCII-only directory. Leave the original signing files and older releases in place.
+$buildProject = $project
+if ($project.ToCharArray().Where({[int]$_ -gt 127}).Count -gt 0) {
+    $buildProject = Join-Path 'D:/DSH-gongzuo' ("DoubaoGestureLSP-" + [Guid]::NewGuid().ToString('N'))
+    Write-Host "Building in $buildProject"
+    robocopy $project $buildProject /E /XD .git build .gradle dist keystore __pycache__ /NFL /NDL /NJH /NJS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw 'Failed to copy sources to ASCII build directory' }
 }
 $javaHome = 'D:\tools\jdk\jdk-21.0.13.1+2'
 if (-not (Test-Path -LiteralPath $javaHome)) {
@@ -51,23 +42,28 @@ Get-Content -LiteralPath $properties | ForEach-Object {
     $key, $value = $_ -split '=', 2
     $config[$key] = $value
 }
-$distDir = Join-Path $project 'dist'
-Get-ChildItem -LiteralPath $distDir -File -ErrorAction SilentlyContinue | Remove-Item -Force
 $env:JAVA_HOME = $javaHome
-& $gradle -p $project :app:testDebugUnitTest :app:assembleRelease --no-daemon --console=plain
+& $gradle -p $buildProject :app:testDebugUnitTest :app:lintRelease :app:assembleRelease --no-daemon --console=plain
 if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
 
 $unsigned = Join-Path $project "dist\DoubaoGestureLSP-$version-unsigned.apk"
 $signed = Join-Path $project "dist\DoubaoGestureLSP-$version.apk"
 $aligned = "$signed.unaligned"
-Copy-Item -LiteralPath (Join-Path $project 'app\build\outputs\apk\release\app-release-unsigned.apk') `
+Copy-Item -LiteralPath (Join-Path $buildProject 'app\build\outputs\apk\release\app-release-unsigned.apk') `
     -Destination $unsigned -Force
 & "$buildTools\zipalign.exe" -f -p 4 $unsigned $aligned
 if ($LASTEXITCODE -ne 0) { throw 'zipalign failed' }
-& "$buildTools\apksigner.bat" sign --ks $keystore --ks-key-alias $config.keyAlias `
-    --ks-pass "pass:$($config.storePassword)" --key-pass "pass:$($config.keyPassword)" `
-    --out $signed $aligned
-if ($LASTEXITCODE -ne 0) { throw 'APK signing failed' }
+try {
+    $env:DOUBAO_STORE_PASS = $config.storePassword
+    $env:DOUBAO_KEY_PASS = $config.keyPassword
+    & "$buildTools/apksigner.bat" sign --ks $keystore --ks-key-alias $config.keyAlias `
+        --ks-pass env:DOUBAO_STORE_PASS --key-pass env:DOUBAO_KEY_PASS `
+        --out $signed $aligned
+    if ($LASTEXITCODE -ne 0) { throw 'APK signing failed' }
+} finally {
+    $env:DOUBAO_STORE_PASS = $null
+    $env:DOUBAO_KEY_PASS = $null
+}
 Remove-Item -LiteralPath $aligned -Force
 & "$buildTools\apksigner.bat" verify --verbose --print-certs $signed
 if ($LASTEXITCODE -ne 0) { throw 'APK verification failed' }

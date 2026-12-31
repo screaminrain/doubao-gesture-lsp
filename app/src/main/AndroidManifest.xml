@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     package="work.doubao.gesture">
 
-    <!-- The module process enumerates every launchable app for the gesture
-         picker; the IME process cannot (package visibility on Android 11+). -->
-    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- The gesture picker enumerates arbitrary installed applications and activities.
+         Keep this permission for the sideloaded module; the host IME has limited visibility. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
 
     <!-- 「检测更新」uses GitHub Releases API over HTTPS. -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -24,7 +26,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="为官方豆包输入法 1.5.11 恢复完整下滑手势、标签、侧栏与外观定制" />
+            android:value="为官方豆包输入法 1.5.10 / 1.5.11 / 1.5.13 提供滑动手势和键帽标签，1.5.11 起支持文字编辑面板" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />

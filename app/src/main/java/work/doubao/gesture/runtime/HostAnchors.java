@@ -1,6 +1,8 @@
 package work.doubao.gesture.runtime;
 
 import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.os.Build;
 import android.view.ViewGroup;
 
 import java.lang.reflect.Field;
@@ -309,8 +311,9 @@ public final class HostAnchors {
     public static boolean isAtLeast(Context context, int versionCodeThreshold) {
         if (context == null) return false;
         try {
-            long vc = context.getPackageManager()
-                    .getPackageInfo(TARGET_PACKAGE, 0).getLongVersionCode();
+            PackageInfo info = context.getPackageManager().getPackageInfo(TARGET_PACKAGE, 0);
+            long vc = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? info.getLongVersionCode() : info.versionCode;
             return vc >= versionCodeThreshold;
         } catch (Throwable ignored) {
             return false;

@@ -1,4 +1,4 @@
-# 豆包下滑手势 · 独立 LSPosed 模块 2.1.56
+# 豆包下滑手势 · 独立 LSPosed 模块 2.1.59
 
 面向官方豆包输入法 1.5.10 / 1.5.11 / 1.5.13 的独立 LSPosed 模块，包名 `work.doubao.gesture`。不修改官方 APK，不依赖修改版输入法的 `libdbi.so` / `liblsplant.so`。
 
@@ -7,10 +7,16 @@
 - 9 键上滑/下滑、26 键下滑、下滑标签、上滑符号
 - 下滑动作「打开应用」，可选小窗启动
 - 自定义下滑指令：`app:<包名>` 与裸 URI 同样支持小窗
+- 滑选与光标移动提供精细、标准、快速、自适应四档速度，默认精细
+- 手动开启的性能诊断，采样 60 秒后自动停止
 - 配置备份与恢复
 - 剪贴板 / 常用语自动关闭与剪贴板点击置顶
 - 数字键盘顶部符号栏默认关闭（竖屏 / 横屏均可单独开启）
-- 文字编辑面板（注入豆包原生工具栏 `<I>` 图标，支持光标移动 / 选择 / 全选 / 退格 / 空格 / 回车 / 复制 / 剪切 / 粘贴 / 剪贴板；也可在下滑或侧栏动作中选择「文字编辑」）
+- 文字编辑面板（注入豆包原生工具栏 `<I>` 图标，支持光标移动 / 选择 / 全选 / 退格 / 空格 / 回车 / 复制 / 剪切 / 粘贴 / 剪贴板；也可在下滑动作中选择「文字编辑」）
+
+2.1.59 已清理 Java 运行时中的旧美化、壁纸、字体、音效、触摸特效、增强侧栏、Web 管理、剪贴板搜索、词库导入和 AI 功能。自定义指令中的 `ai:` 已停止执行，其他现有文本、按键、打开应用、URI 和 Shell 指令继续保留。旧偏好和资源文件留在本机，便于回退历史版本。1.5.10 仍使用独立的兼容 dex，本轮 Java 功能和清理主要适用于 1.5.11 / 1.5.13。
+
+当前 2.1.59 已完成签名构建，144 项测试通过，Release Lint 为 0 错误。本版未进行设备实测。[GitHub Release](https://github.com/screaminrain/doubao-gesture-lsp/releases/tag/v2.1.59) 提供安装包、源码归档和校验文件，详细变更见 [2.1.59 更新记录](docs/CHANGELOG-2.1.59.md)。
 
 ## 安装
 
@@ -30,7 +36,7 @@
 ## 构建（Java 源码）
 
 本项目 1.5.11+ 的 `swipe.*` 运行时已全部改为 Java 源码，
-位于 `app/src/main/java/swipe/`（41 个源文件，其中 `NativeManager.java`
+位于 `app/src/main/java/swipe/`（10 个源文件，其中 `NativeManager.java`
 是模块侧 shim）。Gradle 的
 `compileSwipeJava` / `dexSwipeClasses` 任务会把它编译成独立的
 `swipe.dex` 资源，运行时通过原版 `DexClassLoader` 加载；该 dex 是构建产物，
@@ -53,12 +59,12 @@
 ```bat
 set JAVA_HOME=D:\tools\jdk\jdk-21.0.13.1+2
 set PATH=%JAVA_HOME%\bin;%PATH%
-D:\tools\gradle\gradle-9.3.0\bin\gradle.bat -p . :app:testDebugUnitTest :app:assembleRelease --no-daemon --console=plain
+D:\tools\gradle\gradle-9.3.0\bin\gradle.bat -p . :app:testDebugUnitTest :app:lintRelease :app:assembleRelease --no-daemon --console=plain
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\sign-release.ps1
 ```
 
 也可以直接执行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\rebuild.ps1`
-一次完成单元测试、Release 构建、签名与 `apksigner` / `zipalign` 校验。
+一次完成单元测试、Release Lint、Release 构建、签名与 `apksigner` / `zipalign` 校验。
 
 仓库不再包含 smali 运行时源码与旧的 dex 重汇编脚本；所有 1.5.11+ 运行时修改都在
 `app/src/main/java/swipe/` 的 Java 源码中完成。
