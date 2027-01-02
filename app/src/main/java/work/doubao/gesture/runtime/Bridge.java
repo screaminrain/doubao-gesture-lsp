@@ -46,6 +46,7 @@ public final class Bridge {
     private static volatile Method mGetKeyboardJni;
     private static volatile Method mGetCurrentKbdType;
     private static volatile Method mStopAndCommit;
+    private static volatile Method mCommitSymbol;
     private static volatile Method mGetService;
     private static volatile Method mGetInputConnection;
     private static volatile Field mImeInputViewField;
@@ -117,6 +118,12 @@ public final class Bridge {
             final int expectedArity = intField(hookObject, "expectedArity", -1);
             final Object beforeCallback = field(hookObject, "before");
             final Object afterCallback = field(hookObject, "after");
+            // Resolve the donor's reflective callback surface once.  The old
+            // invokeBefore() walked getMethods()/getDeclaredConstructor() and
+            // looked up both Decision fields on every hooked call (i.e. on
+            // every key frame), even though none of them can change later.
+            final BeforeInvoker beforeInvoker = beforeCallback == null
+                    ? null : BeforeInvoker.create(beforeCallback);
             final Method afterMethod = afterCallback == null ? null
                     : findOneParamMethod(afterCallback.getClass(), "after");
             if (afterMethod != null) afterMethod.setAccessible(true);
@@ -131,25 +138,22 @@ public final class Bridge {
                         if (expected != all.length) {
                             logError("arity mismatch for " + tag + " expected=" + expected
                                     + " actual=" + all.length, new IllegalArgumentException("arity"));
-                        } else {
-                            Object before = beforeCallback;
-                            if (before != null) {
-                                Invocation invocation = invokeBefore(before, all);
-                                // The donor callbacks receive the live argument array and may
-                                // rewrite parameters (e.g. prepareSwipeSymbol edits drawText's
-                                // caption).  Propagate those edits to the real hook parameter.
-                                if (!targetStatic && param.args != null) {
-                                    System.arraycopy(all, 1, param.args, 0, param.args.length);
+                        } else if (beforeInvoker != null) {
+                            Invocation invocation = beforeInvoker.invoke(all);
+                            // The donor callbacks receive the live argument array and may
+                            // rewrite parameters (e.g. prepareSwipeSymbol edits drawText's
+                            // caption).  Propagate those edits to the real hook parameter.
+                            if (!targetStatic && param.args != null) {
+                                System.arraycopy(all, 1, param.args, 0, param.args.length);
+                            }
+                            if (invocation.handled) {
+                                handled = true;
+                                Object result = invocation.result;
+                                if (result == null && targetReturnType.isPrimitive()
+                                        && targetReturnType != void.class) {
+                                    result = defaultValue(targetReturnType);
                                 }
-                                if (invocation.handled) {
-                                    handled = true;
-                                    Object result = invocation.result;
-                                    if (result == null && targetReturnType.isPrimitive()
-                                            && targetReturnType != void.class) {
-                                        result = defaultValue(targetReturnType);
-                                    }
-                                    param.setResult(result);
-                                }
+                                param.setResult(result);
                             }
                         }
                     } catch (Throwable error) {
@@ -213,27 +217,71 @@ public final class Bridge {
         Object result;
     }
 
-    private static Invocation invokeBefore(Object before, Object[] args) throws Exception {
-        Method m = null;
-        for (Method candidate : before.getClass().getMethods()) {
-            if (candidate.getName().equals("before") && candidate.getParameterTypes().length == 2) {
-                m = candidate;
-                break;
+    /**
+     * Cached reflective surface of one donor {@code before(Object[], Decision)}
+     * callback.  All lookups happen once at install time; a call only creates
+     * the Decision instance and invokes the already-resolved method/fields.
+     */
+    private static final class BeforeInvoker {
+        private final Object target;
+        private final Method method;
+        private final Constructor<?> decisionCtor;
+        private final Field handledField;
+        private final Field valueField;
+        private final Throwable resolveError;
+
+        private BeforeInvoker(Object target, Method method, Constructor<?> decisionCtor,
+                              Field handledField, Field valueField, Throwable resolveError) {
+            this.target = target;
+            this.method = method;
+            this.decisionCtor = decisionCtor;
+            this.handledField = handledField;
+            this.valueField = valueField;
+            this.resolveError = resolveError;
+        }
+
+        static BeforeInvoker create(Object target) {
+            try {
+                Method method = findBeforeMethod(target.getClass());
+                if (method == null) {
+                    throw new NoSuchMethodException("before(Object[], Decision)");
+                }
+                Class<?> decisionClass = method.getParameterTypes()[1];
+                Constructor<?> ctor = decisionClass.getDeclaredConstructor();
+                try {
+                    ctor.setAccessible(true);
+                } catch (Throwable ignored) {
+                }
+                Field handled = decisionClass.getField("handled");
+                Field value = decisionClass.getField("value");
+                method.setAccessible(true);
+                return new BeforeInvoker(target, method, ctor, handled, value, null);
+            } catch (Throwable error) {
+                return new BeforeInvoker(target, null, null, null, null, error);
             }
         }
-        if (m == null) {
-            throw new NoSuchMethodException("before(Object[], Decision)");
+
+        Invocation invoke(Object[] args) throws Exception {
+            if (resolveError != null) {
+                if (resolveError instanceof Exception) throw (Exception) resolveError;
+                throw new RuntimeException(resolveError);
+            }
+            Object decision = decisionCtor.newInstance();
+            method.invoke(target, args, decision);
+            Invocation out = new Invocation();
+            out.handled = handledField.getBoolean(decision);
+            out.result = valueField.get(decision);
+            return out;
         }
-        Class<?> decisionClass = m.getParameterTypes()[1];
-        Object decision = decisionClass.getDeclaredConstructor().newInstance();
-        m.setAccessible(true);
-        m.invoke(before, args, decision);
-        Invocation out = new Invocation();
-        Field handled = decisionClass.getField("handled");
-        Field value = decisionClass.getField("value");
-        out.handled = handled.getBoolean(decision);
-        out.result = value.get(decision);
-        return out;
+    }
+
+    private static Method findBeforeMethod(Class<?> type) {
+        for (Method candidate : type.getMethods()) {
+            if (candidate.getName().equals("before") && candidate.getParameterTypes().length == 2) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     private static Method findOneParamMethod(Class<?> type, String name) {
@@ -354,11 +402,17 @@ public final class Bridge {
     // ---------------------------------------------------------------------
     // Host reflection helpers (target is official Doubao IME 1.5.10)
     // ---------------------------------------------------------------------
+    private static volatile long keyboardJniRetryAt;
+
     public static Object keyboardJni() {
         Object cached = cachedJni;
         if (cached != null) return cached;
+        // When the host class/method is missing, do not repeat Class.forName
+        // and four getMethod() lookups on every touch for a few seconds.
+        if (SystemClock.uptimeMillis() < keyboardJniRetryAt) return null;
         synchronized (Bridge.class) {
             if (cachedJni != null) return cachedJni;
+            if (SystemClock.uptimeMillis() < keyboardJniRetryAt) return null;
             try {
                 ClassLoader loader = RuntimeBootstrap.targetLoader();
                 Class<?> c = Class.forName("com.bytedance.android.doubaoime.KeyboardJni", true, loader);
@@ -366,10 +420,17 @@ public final class Bridge {
                 mGetCurrentKbdType = c.getMethod("getCurrentKbdType");
                 mStopAndCommit = c.getMethod("stopInputAndCommitPinyin");
                 mGetService = c.getMethod("getService");
+                try {
+                    mCommitSymbol = c.getMethod("commitSymbol", String.class, boolean.class);
+                } catch (NoSuchMethodException ignored) {
+                    // Keep the existing text-commit fallback for older hosts.
+                    mCommitSymbol = null;
+                }
                 Object value = mGetKeyboardJni.invoke(null);
                 if (value != null) cachedJni = value;
                 return value;
             } catch (Throwable error) {
+                keyboardJniRetryAt = SystemClock.uptimeMillis() + 5000L;
                 return null;
             }
         }
@@ -455,6 +516,22 @@ public final class Bridge {
     }
 
     private static volatile Method mImeConnectionWrapper;
+
+    /** Let the host flush its pending English composition before the symbol. */
+    public static boolean commitSymbol(String text) {
+        if (text == null || text.isEmpty()) return false;
+        try {
+            Object jni = keyboardJni();
+            Method commit = mCommitSymbol;
+            if (jni == null || commit == null) return false;
+            // false: do not append a custom swipe symbol to recent-symbol history.
+            commit.invoke(jni, text, false);
+            return true;
+        } catch (Throwable error) {
+            logError("commitSymbol", unwrap(error));
+            return false;
+        }
+    }
 
     public static void commitText(String text) {
         Object service = imeService();

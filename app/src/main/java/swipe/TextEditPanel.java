@@ -584,12 +584,23 @@ public class TextEditPanel {
         }
     }
 
+    // Host enum constants never change; resolve them once instead of doing two
+    // Class.forName + Enum.valueOf lookups on every toolbar button press.
+    private static volatile Object keySoundNone;
+    private static volatile Object keyVibrateFunction;
+
     private static void vibrate() {
         try {
-            Class<?> ksClass = Class.forName("com.bytedance.android.input.keyboard.UserInteractiveManagerNext$KeySound");
-            Class<?> kvClass = Class.forName("com.bytedance.android.input.keyboard.UserInteractiveManagerNext$KeyVibrate");
-            Object ks = Enum.valueOf((Class<Enum>) ksClass.asSubclass(Enum.class), "NONE");
-            Object kv = Enum.valueOf((Class<Enum>) kvClass.asSubclass(Enum.class), "FUNCTION");
+            Object ks = keySoundNone;
+            Object kv = keyVibrateFunction;
+            if (ks == null || kv == null) {
+                Class<?> ksClass = Class.forName("com.bytedance.android.input.keyboard.UserInteractiveManagerNext$KeySound");
+                Class<?> kvClass = Class.forName("com.bytedance.android.input.keyboard.UserInteractiveManagerNext$KeyVibrate");
+                ks = Enum.valueOf((Class<Enum>) ksClass.asSubclass(Enum.class), "NONE");
+                kv = Enum.valueOf((Class<Enum>) kvClass.asSubclass(Enum.class), "FUNCTION");
+                keySoundNone = ks;
+                keyVibrateFunction = kv;
+            }
             KeyboardJni.PlayKeyClick(((Enum<?>) ks).ordinal(), ((Enum<?>) kv).ordinal());
         } catch (Throwable ignored) {
         }

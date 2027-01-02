@@ -1,7 +1,6 @@
 package work.doubao.gesture.runtime;
 
 import android.app.ActivityOptions;
-import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -17,9 +16,10 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Launches an installed application from a down-swipe gesture, optionally in a
@@ -66,9 +66,42 @@ public final class AppLauncher {
     private static final float BOUNDS_HEIGHT_RATIO = 0.62f;
 
     private static volatile Boolean rootAvailable;
+    private static volatile long rootCheckedAt;
+    private static final long ROOT_RETRY_MS = 30_000L;
     private static volatile boolean hiddenApiExempted;
+    private static volatile Method setLaunchWindowingMode;
+    private static volatile boolean setLaunchWindowingModeResolved;
+    private static final int MAX_PENDING_LAUNCHES = 8;
+    private static final RejectedExecutionHandler DROP_OLDEST_LAUNCH =
+            (task, executor) -> {
+                if (executor.isShutdown()) return;
+                Runnable dropped = executor.getQueue().poll();
+                if (dropped != null) {
+                    Bridge.log("launch queue full; dropped oldest pending request");
+                }
+                if (!executor.getQueue().offer(task)) {
+                    Bridge.log("launch queue full; dropped newest request");
+                }
+            };
+    /**
+     * Serialises gesture launches on one daemon worker with a bounded backlog.
+     * If root commands stall, the newest request replaces the oldest pending
+     * one instead of accumulating an unbounded line of stale launches.
+     */
+    private static final ThreadPoolExecutor LAUNCH_EXECUTOR =
+            createLaunchExecutor(MAX_PENDING_LAUNCHES);
 
     private AppLauncher() {
+    }
+
+    static ThreadPoolExecutor createLaunchExecutor(int capacity) {
+        if (capacity < 1) throw new IllegalArgumentException("capacity must be positive");
+        return new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(capacity), r -> {
+                    Thread thread = new Thread(r, "doubao-app-launch");
+                    thread.setDaemon(true);
+                    return thread;
+                }, DROP_OLDEST_LAUNCH);
     }
 
     // ------------------------------------------------------------------
@@ -146,19 +179,17 @@ public final class AppLauncher {
     /** True when {@code su} is usable, i.e. the shell strategy can run. */
     public static boolean hasRoot() {
         Boolean cached = rootAvailable;
-        if (cached != null) return cached;
-        boolean available = false;
-        try {
-            ProcessBuilder builder = new ProcessBuilder("su", "-c", "id -u");
-            builder.redirectErrorStream(true);
-            Process process = builder.start();
-            String output = readAll(process.getInputStream());
-            process.waitFor(2, TimeUnit.SECONDS);
-            available = output.trim().startsWith("0");
-        } catch (Throwable error) {
-            available = false;
+        if (cached != null && (cached || android.os.SystemClock.elapsedRealtime() - rootCheckedAt < ROOT_RETRY_MS)) {
+            return cached;
         }
+        // Timeout-bounded su probe.  The old implementation read the process
+        // stream to EOF with no timeout, so an su prompt or stuck daemon could
+        // block the caller forever.  A negative result is only cached for a
+        // short window, so granting root later takes effect without restarting.
+        String output = runSu("id -u", 2);
+        boolean available = output != null && output.trim().startsWith("0");
         rootAvailable = available;
+        rootCheckedAt = android.os.SystemClock.elapsedRealtime();
         return available;
     }
 
@@ -206,14 +237,14 @@ public final class AppLauncher {
         if (context == null || pkg == null || pkg.isEmpty() || "none".equals(pkg)) {
             return;
         }
-        new Thread(() -> {
+        LAUNCH_EXECUTOR.execute(() -> {
             int mode = resolveMode(modeSpec);
             // Preferred: the module process can see every package.
             if (launchViaModule(context, pkg, activity, mode)) {
                 return;
             }
             launchInternal(context, pkg, activity, modeSpec);
-        }, "doubao-app-launch").start();
+        });
     }
 
     /**
@@ -229,42 +260,19 @@ public final class AppLauncher {
         if (context == null || uri == null || uri.isEmpty()) {
             return;
         }
-        new Thread(() -> {
+        LAUNCH_EXECUTOR.execute(() -> {
             int mode = resolveMode(modeSpec);
             if (launchUriViaModule(context, uri, mode)) {
                 return;
             }
             launchUriInternal(context, uri, modeSpec);
-        }, "doubao-uri-launch").start();
+        });
     }
 
-    /** Asks the module process to start a URI (ordered broadcast). */
+    /** Asks the authenticated module service to start a URI. */
     private static boolean launchUriViaModule(Context context, String uri, int mode) {
-        try {
-            Intent intent = new Intent(LaunchReceiver.ACTION_LAUNCH);
-            intent.setComponent(new ComponentName("work.doubao.gesture",
-                    "work.doubao.gesture.runtime.LaunchReceiver"));
-            intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
-            intent.putExtra(LaunchReceiver.EXTRA_URI, uri);
-            intent.putExtra(LaunchReceiver.EXTRA_MODE, mode);
-            final CountDownLatch latch = new CountDownLatch(1);
-            final AtomicInteger result = new AtomicInteger(LaunchReceiver.RESULT_FAILED);
-            context.sendOrderedBroadcast(intent, null, new BroadcastReceiver() {
-                @Override
-                public void onReceive(Context ctx, Intent received) {
-                    result.set(getResultCode());
-                    latch.countDown();
-                }
-            }, null, 0, null, null);
-            if (!latch.await(4, TimeUnit.SECONDS)) {
-                Bridge.log("module uri launch: timeout");
-                return false;
-            }
-            return result.get() == LaunchReceiver.RESULT_OK;
-        } catch (Throwable error) {
-            Bridge.logError("module uri launch broadcast", error);
-            return false;
-        }
+        return HostBridgeClient.launch(context, null, null, mode, uri)
+                == HostBridgeService.RESULT_OK;
     }
 
     private static void launchUriInternal(Context context, String uri, String modeSpec) {
@@ -290,37 +298,10 @@ public final class AppLauncher {
         toast(context, "无法打开链接：" + uri);
     }
 
-    /**
-     * Asks the module process to start the app (ordered broadcast, result code
-     * tells whether it worked).
-     */
+    /** Asks the authenticated module service to start the app. */
     private static boolean launchViaModule(Context context, String pkg, String activity, int mode) {
-        try {
-            Intent intent = new Intent(LaunchReceiver.ACTION_LAUNCH);
-            intent.setComponent(new ComponentName("work.doubao.gesture",
-                    "work.doubao.gesture.runtime.LaunchReceiver"));
-            intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
-            intent.putExtra(LaunchReceiver.EXTRA_PKG, pkg);
-            intent.putExtra(LaunchReceiver.EXTRA_ACTIVITY, activity);
-            intent.putExtra(LaunchReceiver.EXTRA_MODE, mode);
-            final CountDownLatch latch = new CountDownLatch(1);
-            final AtomicInteger result = new AtomicInteger(LaunchReceiver.RESULT_FAILED);
-            context.sendOrderedBroadcast(intent, null, new BroadcastReceiver() {
-                @Override
-                public void onReceive(Context ctx, Intent received) {
-                    result.set(getResultCode());
-                    latch.countDown();
-                }
-            }, null, 0, null, null);
-            if (!latch.await(4, TimeUnit.SECONDS)) {
-                Bridge.log("module launch: timeout");
-                return false;
-            }
-            return result.get() == LaunchReceiver.RESULT_OK;
-        } catch (Throwable error) {
-            Bridge.logError("module launch broadcast", error);
-            return false;
-        }
+        return HostBridgeClient.launch(context, pkg, activity, mode, null)
+                == HostBridgeService.RESULT_OK;
     }
 
     private static void launchInternal(Context context, String pkg, String activity, String modeSpec) {
@@ -583,26 +564,40 @@ public final class AppLauncher {
     }
 
     private static Method resolveSetLaunchWindowingMode() {
+        Method cached = setLaunchWindowingMode;
+        if (cached != null || setLaunchWindowingModeResolved) return cached;
         exemptHiddenApi();
         Class<?> type = ActivityOptions.class;
+        Method found = null;
         try {
-            return type.getDeclaredMethod("setLaunchWindowingMode", int.class);
+            found = type.getDeclaredMethod("setLaunchWindowingMode", int.class);
         } catch (Throwable ignored) {
             // Fall through to a scan: some ROMs declare the method with a
             // different signature ordering or after obfuscation-free patches.
         }
-        try {
-            for (Method method : type.getDeclaredMethods()) {
-                if (!"setLaunchWindowingMode".equals(method.getName())) continue;
-                Class<?>[] params = method.getParameterTypes();
-                if (params.length == 1 && params[0] == int.class) {
-                    return method;
+        if (found == null) {
+            try {
+                for (Method method : type.getDeclaredMethods()) {
+                    if (!"setLaunchWindowingMode".equals(method.getName())) continue;
+                    Class<?>[] params = method.getParameterTypes();
+                    if (params.length == 1 && params[0] == int.class) {
+                        found = method;
+                        break;
+                    }
                 }
+            } catch (Throwable error) {
+                Bridge.logError("scan setLaunchWindowingMode", error);
             }
-        } catch (Throwable error) {
-            Bridge.logError("scan setLaunchWindowingMode", error);
         }
-        return null;
+        if (found != null) {
+            try {
+                found.setAccessible(true);
+            } catch (Throwable ignored) {
+            }
+        }
+        setLaunchWindowingMode = found;
+        setLaunchWindowingModeResolved = true;
+        return found;
     }
 
     private static void exemptHiddenApi() {

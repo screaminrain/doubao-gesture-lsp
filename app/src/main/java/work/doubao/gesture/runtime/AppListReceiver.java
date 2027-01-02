@@ -1,146 +1,122 @@
 package work.doubao.gesture.runtime;
 
-import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
-import android.content.pm.ResolveInfo;
-import android.graphics.Bitmap;
-import android.graphics.Canvas;
-import android.graphics.drawable.BitmapDrawable;
-import android.graphics.drawable.Drawable;
+import android.os.Bundle;
 import android.util.Base64;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.text.Collator;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
-/**
- * Dumps the complete launchable-app list from the module's own process (the
- * module APK declares {@code QUERY_ALL_PACKAGES}, the IME process cannot see
- * most packages).
- *
- * <p>Two delivery channels, both triggered by {@link #ACTION_DUMP}:
- *
- * <ul>
- *   <li><b>push</b> — when the request carries {@link #EXTRA_REPLY_TO}, every
- *       app is broadcast back to that package ({@link #ACTION_ITEM} rows plus a
- *       final {@link #ACTION_DONE}); the picker registers a receiver for them.
- *       Broadcast delivery does not depend on package visibility.</li>
- *   <li><b>file</b> — the same list is written to
- *       {@code files/applist.json} so a root shell can {@code cat} it.</li>
- * </ul>
- */
-public class AppListReceiver extends BroadcastReceiver {
-    public static final String ACTION_DUMP = "work.doubao.gesture.action.DUMP_APPS";
+public final class AppListReceiver {
     public static final String ACTION_ITEM = "work.doubao.gesture.action.APP_ITEM";
+    public static final String ACTION_BATCH = "work.doubao.gesture.action.APP_BATCH";
     public static final String ACTION_DONE = "work.doubao.gesture.action.APP_DONE";
 
-    public static final String EXTRA_REPLY_TO = "reply_to";
     public static final String EXTRA_LABEL = "label";
     public static final String EXTRA_PKG = "pkg";
     public static final String EXTRA_ACTIVITY = "activity";
     public static final String EXTRA_ICON = "icon";
     public static final String EXTRA_COUNT = "count";
+    public static final String EXTRA_BATCH = "batch";
+    public static final String EXTRA_TOKEN = "token";
 
+    static final int BATCH_SIZE = 24;
     public static final String FILE_NAME = "applist.json";
-    /** Absolute path of the dump file inside the module's data directory. */
-    public static final String FILE_PATH = "/data/data/work.doubao.gesture/files/" + FILE_NAME;
 
-    private static final int ICON_PX = 64;
+    private static final ThreadPoolExecutor EXECUTOR =
+            new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                    new ArrayBlockingQueue<>(2), r -> {
+                        Thread thread = new Thread(r, "doubao-app-list");
+                        thread.setDaemon(true);
+                        return thread;
+                    }, new ThreadPoolExecutor.AbortPolicy());
 
-    @Override
-    public void onReceive(Context context, Intent intent) {
-        if (context == null || intent == null || !ACTION_DUMP.equals(intent.getAction())) {
-            return;
-        }
-        final PendingResult pending = goAsync();
-        final Context app = context.getApplicationContext();
-        final String replyTo = intent.getStringExtra(EXTRA_REPLY_TO);
-        new Thread(() -> {
-            try {
-                dump(app, replyTo);
-            } catch (Throwable error) {
-                Bridge.logError("dump app list", error);
-            } finally {
-                pending.finish();
-            }
-        }, "doubao-app-dump").start();
+    private AppListReceiver() {
     }
 
-    private static void dump(Context context, String replyTo) throws Exception {
-        PackageManager pm = context.getPackageManager();
-        Intent main = new Intent(Intent.ACTION_MAIN);
-        main.addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> resolved = pm.queryIntentActivities(main, 0);
-
-        List<Object[]> rows = new ArrayList<>();
-        if (resolved != null) {
-            for (ResolveInfo info : resolved) {
-                if (info == null || info.activityInfo == null
-                        || info.activityInfo.packageName == null) {
-                    continue;
-                }
-                String pkg = info.activityInfo.packageName;
-                String activityName = info.activityInfo.name;
-                CharSequence rawLabel = null;
-                byte[] icon = null;
+    static boolean submit(Context context, String replyTo, String token,
+                          boolean push, boolean writeFile) {
+        Context app = context.getApplicationContext();
+        if (app == null) app = context;
+        if (app == null || token == null || token.isEmpty()) return false;
+        final Context targetContext = app;
+        try {
+            Future<?> task = EXECUTOR.submit(() -> {
                 try {
-                    rawLabel = info.loadLabel(pm);
-                    icon = iconBytes(info.loadIcon(pm));
-                } catch (Throwable ignored) {
+                    AppCatalog.Snapshot snapshot = AppCatalog.snapshot(targetContext);
+                    if (writeFile) writeFile(targetContext, snapshot);
+                    if (push && isAllowedReplyTarget(replyTo)) {
+                        push(targetContext, replyTo, token, snapshot);
+                    }
+                } catch (Throwable error) {
+                    Bridge.logError("deliver app list", error);
                 }
-                String label = rawLabel == null ? pkg : rawLabel.toString();
-                rows.add(new Object[]{label, pkg, icon, activityName});
-            }
-        }
-        final Collator collator = Collator.getInstance(Locale.CHINA);
-        Collections.sort(rows, new Comparator<Object[]>() {
-            @Override
-            public int compare(Object[] a, Object[] b) {
-                int byLabel = collator.compare((String) a[0], (String) b[0]);
-                return byLabel != 0 ? byLabel : ((String) a[1]).compareTo((String) b[1]);
-            }
-        });
-
-        Bridge.log("app list dumped: " + rows.size() + " apps, replyTo=" + replyTo);
-        writeFile(context, rows);
-        if (replyTo != null && !replyTo.isEmpty()) {
-            push(context, replyTo, rows);
+            });
+            task.get();
+            return true;
+        } catch (RejectedExecutionException full) {
+            Bridge.log("app list request dropped: worker queue full");
+            return false;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (ExecutionException failure) {
+            Bridge.logError("deliver app list", failure.getCause());
+            return false;
         }
     }
 
-    private static void push(Context context, String replyTo, List<Object[]> rows) {
-        for (Object[] row : rows) {
-            Intent item = new Intent(ACTION_ITEM);
-            item.setPackage(replyTo);
-            item.putExtra(EXTRA_LABEL, (String) row[0]);
-            item.putExtra(EXTRA_PKG, (String) row[1]);
-            if (row[2] != null) {
-                item.putExtra(EXTRA_ICON, (byte[]) row[2]);
-            }
-            if (row.length > 3 && row[3] != null) {
-                item.putExtra(EXTRA_ACTIVITY, (String) row[3]);
-            }
+    private static boolean isAllowedReplyTarget(String replyTo) {
+        return HostBridgeService.TARGET_PACKAGE.equals(replyTo)
+                || HostBridgeService.MODULE_PACKAGE.equals(replyTo);
+    }
+
+    static String filePath(Context context) {
+        Context app = context == null ? null : context.getApplicationContext();
+        if (app == null) app = context;
+        if (app == null) return null;
+        File dir = app.getFilesDir();
+        return dir == null ? null : new File(dir, FILE_NAME).getAbsolutePath();
+    }
+
+    private static void push(Context context, String replyTo, String token,
+                             AppCatalog.Snapshot snapshot) {
+        List<Object[]> rows = new ArrayList<>(snapshot.entries.size());
+        for (AppCatalog.Entry entry : snapshot.entries) {
+            rows.add(new Object[]{entry.label, entry.pkg, null, entry.activity});
+        }
+        for (int start = 0; start < rows.size(); start += BATCH_SIZE) {
+            int end = Math.min(rows.size(), start + BATCH_SIZE);
+            Intent batch = new Intent(ACTION_BATCH);
+            batch.setPackage(replyTo);
+            batch.putExtra(EXTRA_TOKEN, token);
+            batch.putParcelableArrayListExtra(EXTRA_BATCH, packBatch(rows, start, end));
             try {
-                context.sendBroadcast(item);
+                context.sendBroadcast(batch);
             } catch (Throwable error) {
-                Bridge.logError("push app item", error);
+                Bridge.logError("push app batch", error);
                 return;
             }
         }
         Intent done = new Intent(ACTION_DONE);
         done.setPackage(replyTo);
+        done.putExtra(EXTRA_TOKEN, token);
         done.putExtra(EXTRA_COUNT, rows.size());
         try {
             context.sendBroadcast(done);
@@ -149,19 +125,31 @@ public class AppListReceiver extends BroadcastReceiver {
         }
     }
 
-    private static void writeFile(Context context, List<Object[]> rows) {
+    static ArrayList<Bundle> packBatch(List<Object[]> rows, int start, int end) {
+        ArrayList<Bundle> batch = new ArrayList<>(Math.max(0, end - start));
+        for (int i = start; i < end; i++) {
+            Object[] row = rows.get(i);
+            Bundle item = new Bundle();
+            item.putString(EXTRA_LABEL, (String) row[0]);
+            item.putString(EXTRA_PKG, (String) row[1]);
+            if (row[2] != null) item.putByteArray(EXTRA_ICON, (byte[]) row[2]);
+            if (row.length > 3 && row[3] != null) item.putString(EXTRA_ACTIVITY, (String) row[3]);
+            batch.add(item);
+        }
+        return batch;
+    }
+
+    private static void writeFile(Context context, AppCatalog.Snapshot snapshot) {
+        File temp = null;
         try {
             JSONArray apps = new JSONArray();
-            for (Object[] row : rows) {
+            for (AppCatalog.Entry entry : snapshot.entries) {
                 JSONObject item = new JSONObject();
-                item.put("label", row[0]);
-                item.put("pkg", row[1]);
-                if (row[2] != null) {
-                    item.put("icon", Base64.encodeToString((byte[]) row[2], Base64.NO_WRAP));
-                }
-                if (row.length > 3 && row[3] != null) {
-                    item.put("activity", row[3]);
-                }
+                item.put("label", entry.label);
+                item.put("pkg", entry.pkg);
+                byte[] icon = entry.iconPng(context);
+                if (icon != null) item.put("icon", Base64.encodeToString(icon, Base64.NO_WRAP));
+                if (entry.activity != null) item.put("activity", entry.activity);
                 apps.put(item);
             }
             JSONObject root = new JSONObject();
@@ -169,41 +157,32 @@ public class AppListReceiver extends BroadcastReceiver {
             root.put("apps", apps);
 
             File dir = context.getFilesDir();
-            File temp = new File(dir, FILE_NAME + ".tmp");
-            File out = new File(dir, FILE_NAME);
+            if (dir == null || (!dir.isDirectory() && !dir.mkdirs())) {
+                throw new IllegalStateException("module files directory unavailable");
+            }
+            temp = File.createTempFile(FILE_NAME + ".", ".tmp", dir);
             try (FileOutputStream stream = new FileOutputStream(temp)) {
                 stream.write(root.toString().getBytes(StandardCharsets.UTF_8));
                 stream.flush();
+                stream.getFD().sync();
             }
-            if (out.exists() && !out.delete()) {
-                Bridge.log("could not remove stale app list");
+            File out = new File(dir, FILE_NAME);
+            try {
+                Files.move(temp.toPath(), out.toPath(), StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException unsupported) {
+                Files.move(temp.toPath(), out.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
-            if (!temp.renameTo(out)) {
-                Bridge.log("could not publish app list");
-            }
+            temp = null;
         } catch (Throwable error) {
             Bridge.logError("write app list file", error);
-        }
-    }
-
-    private static byte[] iconBytes(Drawable drawable) {
-        if (drawable == null) return null;
-        try {
-            Bitmap bitmap;
-            if (drawable instanceof BitmapDrawable && ((BitmapDrawable) drawable).getBitmap() != null) {
-                bitmap = ((BitmapDrawable) drawable).getBitmap();
-            } else {
-                bitmap = Bitmap.createBitmap(ICON_PX, ICON_PX, Bitmap.Config.ARGB_8888);
-                Canvas canvas = new Canvas(bitmap);
-                drawable.setBounds(0, 0, ICON_PX, ICON_PX);
-                drawable.draw(canvas);
+        } finally {
+            if (temp != null) {
+                try {
+                    Files.deleteIfExists(temp.toPath());
+                } catch (Throwable ignored) {
+                }
             }
-            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, ICON_PX, ICON_PX, true);
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            scaled.compress(Bitmap.CompressFormat.PNG, 100, out);
-            return out.toByteArray();
-        } catch (Throwable error) {
-            return null;
         }
     }
 }

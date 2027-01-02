@@ -9,8 +9,11 @@ import static org.junit.Assert.assertTrue;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Selection;
 import android.text.SpannableStringBuilder;
+import android.view.KeyEvent;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -22,13 +25,19 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 import org.junit.Test;
+import org.junit.After;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
+import java.time.Duration;
 
 import swipe.FunctionManager;
 
 @RunWith(RobolectricTestRunner.class)
 public class SelectionCopyCutTest {
+    @After public void cancelPendingCopy() {
+        FunctionManager.cancelPendingCopyAll();
+    }
 
     private static ExtractedText extracted(String text, int startOffset, int selStart, int selEnd) {
         ExtractedText et = new ExtractedText();
@@ -359,6 +368,336 @@ public class SelectionCopyCutTest {
     }
 
     @Test
+    public void nativeCopyAndCutWorkWithoutAnyTextReadback() {
+        for (boolean cut : new boolean[]{false, true}) {
+            for (boolean throwsOnExtract : new boolean[]{false, true}) {
+                FakeIc ic = new FakeIc("0123456789");
+                Selection.setSelection(ic.editable, 8, 4);
+                ic.returnNullExtractedText = true;
+                ic.throwOnGetExtractedText = throwsOnExtract;
+                ic.returnNullSelectedText = true;
+                ic.returnNullSurroundingText = true;
+                ic.commitTextSucceeds = false;
+                ic.nativeClipboardSupported = true;
+                ClipboardManager clipboard = clipboardWithText("keep");
+                assertTrue(FunctionManager.performAllTextClipboardAction(ic, clipboard, cut));
+                assertEquals("0123456789", clipboardText(clipboard));
+                assertEquals(cut ? "" : "0123456789", ic.text());
+                assertEquals(1, ic.nativeClipboardCalls);
+                assertEquals(0, ic.commitTextCalls);
+                assertEquals(0, ic.beginBatchCalls);
+            }
+        }
+    }
+
+    @Test
+    public void nativeCopyRestoresReverseAbsoluteSelectionDespiteUnreadableEdges() {
+        FakeIc ic = windowedConnection(false);
+        ic.nativeClipboardSupported = true;
+        ic.selectedTextLimit = 4;
+        ic.returnNullSurroundingText = true;
+        ClipboardManager clipboard = clipboardWithText("keep");
+        assertTrue(FunctionManager.performAllTextClipboardAction(ic, clipboard, false));
+        assertEquals(ic.text(), clipboardText(clipboard));
+        assertSelection(ic, 18, 14);
+        assertEquals(0, ic.commitTextCalls);
+    }
+
+    @Test
+    public void acceptedNativeCopyWithoutClipboardWriteMustStillCopyFullText() {
+        FakeIc ic = windowedConnection(false);
+        ic.nativeClipboardSupported = true;
+        ic.nativeCopyNoOp = true;
+        ClipboardManager clipboard = clipboardWithText("keep");
+        FunctionManager.performAllTextClipboardAction(ic, clipboard, false);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300));
+        assertEquals(ic.text(), clipboardText(clipboard));
+        assertSelection(ic, 18, 14);
+    }
+
+    @Test
+    public void deferredNativeCopyReadsFullSelectionBeforeRestoringOriginalRange() {
+        FakeIc ic = new FakeIc("0123456789");
+        Selection.setSelection(ic.editable, 8, 4);
+        ic.nativeClipboardSupported = true;
+        ic.nativeCopyDelayMillis = 60;
+        ic.returnNullSurroundingText = true;
+        ClipboardManager clipboard = clipboardWithText("keep");
+        FunctionManager.performAllTextClipboardAction(ic, clipboard, false);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100));
+        assertEquals("0123456789", clipboardText(clipboard));
+        assertSelection(ic, 8, 4);
+        assertEquals(0, ic.commitTextCalls);
+    }
+
+    @Test
+    public void copyShortcutHandlesNativeNoOpAndUnreadableTextInterfaces() {
+        for (boolean nativeAccepted : new boolean[]{false, true}) {
+            FakeIc ic = new FakeIc("0123456789");
+            Selection.setSelection(ic.editable, 8, 4);
+            ic.nativeClipboardSupported = nativeAccepted;
+            ic.nativeCopyNoOp = true;
+            ic.copyShortcutSupported = true;
+            ic.returnNullExtractedText = true;
+            ic.returnNullSelectedText = true;
+            ic.returnNullSurroundingText = true;
+            ClipboardManager clipboard = clipboardWithText("keep");
+            FunctionManager.performAllTextClipboardAction(ic, clipboard, false);
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100));
+            assertEquals("0123456789", clipboardText(clipboard));
+            assertEquals(1, ic.copyShortcutCalls);
+            assertEquals(0, ic.commitTextCalls);
+            assertEquals(0, ic.deleteSurroundingCalls);
+        }
+    }
+
+    @Test
+    public void cancelledCopyCannotRunShortcutOrOverwriteClipboardLater() {
+        FakeIc ic = new FakeIc("0123456789");
+        Selection.setSelection(ic.editable, 8, 4);
+        ic.nativeClipboardSupported = true;
+        ic.nativeCopyNoOp = true;
+        ic.copyShortcutSupported = true;
+        ClipboardManager clipboard = clipboardWithText("keep");
+        FunctionManager.performAllTextClipboardAction(ic, clipboard, false);
+        FunctionManager.clearPasteUndo(); // The input lifecycle uses this reset.
+        clipboard.setPrimaryClip(ClipData.newPlainText("other", "new clipboard"));
+        Selection.setSelection(ic.editable, 2);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300));
+        assertEquals("new clipboard", clipboardText(clipboard));
+        assertSelection(ic, 2, 2);
+        assertEquals(0, ic.copyShortcutCalls);
+    }
+
+    @Test
+    public void changingSelectionCancelsPendingCopyWithoutMovingCursorBack() {
+        FakeIc ic = new FakeIc("0123456789");
+        Selection.setSelection(ic.editable, 8, 4);
+        ic.nativeClipboardSupported = true;
+        ic.nativeCopyNoOp = true;
+        ic.copyShortcutSupported = true;
+        ClipboardManager clipboard = clipboardWithText("keep");
+        FunctionManager.performAllTextClipboardAction(ic, clipboard, false);
+        Selection.setSelection(ic.editable, 2);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300));
+        assertEquals("keep", clipboardText(clipboard));
+        assertSelection(ic, 2, 2);
+        assertEquals(0, ic.copyShortcutCalls);
+    }
+
+    @Test
+    public void changedTextCancelsPendingCopyEvenWhenSelectionLengthMatches() {
+        FakeIc ic = new FakeIc("0123456789");
+        Selection.setSelection(ic.editable, 8, 4);
+        ic.nativeClipboardSupported = true;
+        ic.nativeCopyNoOp = true;
+        ClipboardManager clipboard = clipboardWithText("keep");
+        FunctionManager.performAllTextClipboardAction(ic, clipboard, false);
+        ic.editable.replace(0, 1, "A");
+        Selection.setSelection(ic.editable, 0, 10);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300));
+        assertEquals("keep", clipboardText(clipboard));
+        assertSelection(ic, 0, 10);
+    }
+
+    @Test
+    public void failedPendingCopyPreservesClipboardForTruncatedText() {
+        FakeIc ic = new FakeIc("0123456789");
+        Selection.setSelection(ic.editable, 8, 4);
+        ic.nativeClipboardSupported = true;
+        ic.nativeCopyNoOp = true;
+        ic.selectedTextLimit = 4;
+        ClipboardManager clipboard = clipboardWithText("keep");
+        FunctionManager.performAllTextClipboardAction(ic, clipboard, false);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300));
+        assertEquals("keep", clipboardText(clipboard));
+        assertEquals("0123456789", ic.text());
+        assertSelection(ic, 8, 4);
+        assertEquals(0, ic.commitTextCalls);
+    }
+
+    @Test
+    public void aCutCancelsAnEarlierUnfinishedCopy() {
+        FakeIc ic = new FakeIc("0123456789");
+        Selection.setSelection(ic.editable, 8, 4);
+        ic.nativeClipboardSupported = true;
+        ic.nativeCopyNoOp = true;
+        ClipboardManager clipboard = clipboardWithText("keep");
+        FunctionManager.performAllTextClipboardAction(ic, clipboard, false);
+        assertTrue(FunctionManager.performAllTextClipboardAction(ic, clipboard, true));
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300));
+        assertEquals("0123456789", clipboardText(clipboard));
+        assertEquals("", ic.text());
+        assertSelection(ic, 0, 0);
+        assertEquals(0, ic.copyShortcutCalls);
+    }
+
+    @Test
+    public void nativeCutIgnoresAStaleExtractedWindowAndTruncatedSelectedText() {
+        FakeIc ic = windowedConnection(false);
+        String fullText = ic.text();
+        ic.extractOverride = extracted("ABCDEFGHIJ", 10, 8, 4);
+        ic.selectedTextLimit = 4;
+        ic.nativeClipboardSupported = true;
+        ClipboardManager clipboard = clipboardWithText("keep");
+        assertTrue(FunctionManager.performAllTextClipboardAction(ic, clipboard, true));
+        assertEquals(fullText, clipboardText(clipboard));
+        assertEquals("", ic.text());
+        assertSelection(ic, 0, 0);
+        assertEquals(0, ic.commitTextCalls);
+    }
+
+    @Test
+    public void nativeClipboardCommandsAvoidDeferredBatchSelectionUpdates() {
+        for (boolean cut : new boolean[]{false, true}) {
+            FakeIc ic = new FakeIc("0123456789");
+            Selection.setSelection(ic.editable, 3, 1);
+            ic.deferSelectAllInBatch = true;
+            ic.nativeClipboardSupported = true;
+            ClipboardManager clipboard = clipboardWithText("keep");
+            assertTrue(FunctionManager.performAllTextClipboardAction(ic, clipboard, cut));
+            assertEquals("0123456789", clipboardText(clipboard));
+            assertEquals(0, ic.beginBatchCalls);
+            assertEquals(0, ic.nativeClipboardCallsInBatch);
+            if (!cut) assertSelection(ic, 3, 1);
+        }
+    }
+
+    @Test
+    public void rejectedNativeClipboardActionFallsBackToVerifiedFullText() {
+        for (boolean cut : new boolean[]{false, true}) {
+            FakeIc ic = windowedConnection(false);
+            String fullText = ic.text();
+            ClipboardManager clipboard = clipboardWithText("keep");
+            assertTrue(FunctionManager.performAllTextClipboardAction(ic, clipboard, cut));
+            assertEquals(fullText, clipboardText(clipboard));
+            assertEquals(cut ? "" : fullText, ic.text());
+            assertEquals(1, ic.nativeClipboardCalls);
+            assertEquals(cut ? 1 : 0, ic.commitTextCalls);
+            if (!cut) assertSelection(ic, 18, 14);
+        }
+    }
+
+    @Test
+    public void rejectedNativeActionDoesNotCopyOrDeleteAPartialWindow() {
+        for (boolean cut : new boolean[]{false, true}) {
+            FakeIc ic = new FakeIc("0123456789");
+            Selection.setSelection(ic.editable, 3, 1);
+            ic.extractWindowStart = 0;
+            ic.extractWindowLength = 4;
+            ic.clampWindowSelection = true;
+            ic.returnNullSelectedText = true;
+            ClipboardManager clipboard = clipboardWithText("keep");
+            assertFalse(FunctionManager.performAllTextClipboardAction(ic, clipboard, cut));
+            assertEquals("keep", clipboardText(clipboard));
+            assertEquals("0123456789", ic.text());
+            assertSelection(ic, 3, 1);
+            assertEquals(0, ic.commitTextCalls);
+        }
+    }
+
+    @Test
+    public void failedCutRestoresTheOriginalSelectionWhenReplacementIsRejected() {
+        FakeIc ic = new FakeIc("0123456789");
+        Selection.setSelection(ic.editable, 8, 4);
+        ic.commitTextSucceeds = false;
+        ClipboardManager clipboard = clipboardWithText("keep");
+        assertFalse(FunctionManager.performAllTextClipboardAction(ic, clipboard, true));
+        assertEquals("0123456789", ic.text());
+        assertSelection(ic, 8, 4);
+        assertEquals(0, ic.deleteSurroundingCalls);
+    }
+
+    @Test
+    public void failedSelectAllRestoresSelectionWithoutSendingCopyOrCut() {
+        for (boolean cut : new boolean[]{false, true}) {
+            for (boolean throwsOnSelect : new boolean[]{false, true}) {
+                FakeIc ic = new FakeIc("0123456789");
+                Selection.setSelection(ic.editable, 8, 4);
+                ic.selectAllSucceeds = false;
+                ic.selectAllMutatesOnFailure = throwsOnSelect;
+                ic.throwOnSelectAll = throwsOnSelect;
+                ic.nativeClipboardSupported = true;
+                ClipboardManager clipboard = clipboardWithText("keep");
+                assertFalse(FunctionManager.performAllTextClipboardAction(ic, clipboard, cut));
+                assertEquals("keep", clipboardText(clipboard));
+                assertSelection(ic, 8, 4);
+                assertEquals(0, ic.nativeClipboardCalls);
+                assertEquals(0, ic.commitTextCalls);
+            }
+        }
+    }
+
+    @Test
+    public void falseSelectAllReturnCanProceedWhenFullSelectionIsConfirmed() {
+        for (boolean cut : new boolean[]{false, true}) {
+            FakeIc ic = new FakeIc("0123456789");
+            Selection.setSelection(ic.editable, 8, 4);
+            ic.selectAllSucceeds = false;
+            ic.selectAllMutatesOnFailure = true;
+            ic.nativeClipboardSupported = true;
+            ClipboardManager clipboard = clipboardWithText("keep");
+            assertTrue(FunctionManager.performAllTextClipboardAction(ic, clipboard, cut));
+            assertEquals("0123456789", clipboardText(clipboard));
+            assertEquals(cut ? "" : "0123456789", ic.text());
+            if (!cut) assertSelection(ic, 8, 4);
+        }
+    }
+
+    @Test
+    public void rejectedSelectAllWithUnknownEdgesCannotCutAPartialRange() {
+        FakeIc ic = new FakeIc("0123456789");
+        Selection.setSelection(ic.editable, 8, 4);
+        ic.selectAllSucceeds = false;
+        ic.returnNullSurroundingText = true;
+        ic.nativeClipboardSupported = true;
+        ClipboardManager clipboard = clipboardWithText("keep");
+        assertFalse(FunctionManager.performAllTextClipboardAction(ic, clipboard, true));
+        assertEquals("keep", clipboardText(clipboard));
+        assertEquals("0123456789", ic.text());
+        assertSelection(ic, 8, 4);
+        assertEquals(0, ic.nativeClipboardCalls);
+    }
+
+    @Test
+    public void nativeCutIsNotRetriedAfterAFalseReturnWithSideEffects() {
+        FakeIc ic = new FakeIc("0123456789");
+        Selection.setSelection(ic.editable, 8, 4);
+        ic.nativeClipboardMutatesOnFailure = true;
+        ClipboardManager clipboard = clipboardWithText("keep");
+        FunctionManager.performAllTextClipboardAction(ic, clipboard, true);
+        assertEquals("0123456789", clipboardText(clipboard));
+        assertEquals("", ic.text());
+        assertEquals(1, ic.nativeClipboardCalls);
+        assertEquals(0, ic.commitTextCalls);
+    }
+
+    @Test
+    public void throwingNativeCutIsNeverRetried() {
+        for (boolean mutates : new boolean[]{false, true}) {
+            FakeIc ic = new FakeIc("0123456789");
+            Selection.setSelection(ic.editable, 8, 4);
+            ic.nativeClipboardMutatesOnFailure = mutates;
+            ic.throwOnNativeClipboard = true;
+            ClipboardManager clipboard = clipboardWithText("keep");
+            assertFalse(FunctionManager.performAllTextClipboardAction(ic, clipboard, true));
+            assertEquals(mutates ? "0123456789" : "keep", clipboardText(clipboard));
+            assertEquals(mutates ? "" : "0123456789", ic.text());
+            if (!mutates) assertSelection(ic, 8, 4);
+            assertEquals(1, ic.nativeClipboardCalls);
+            assertEquals(0, ic.commitTextCalls);
+        }
+    }
+
+    @Test
+    public void nativeClipboardActionNeedsAConnectionAndClipboardService() {
+        FakeIc ic = new FakeIc("0123456789");
+        assertFalse(FunctionManager.performAllTextClipboardAction(ic, null, true));
+        assertFalse(FunctionManager.performAllTextClipboardAction(null, clipboardWithText("keep"), false));
+        assertEquals(0, ic.selectAllCalls);
+    }
+
+    @Test
     public void selectBeforeUsesTheAbsoluteOriginalAnchor() {
         for (boolean absolute : new boolean[]{false, true}) {
             FakeIc ic = windowedConnection(absolute);
@@ -503,6 +842,7 @@ public class SelectionCopyCutTest {
         boolean returnNullSelectedText;
         boolean throwOnGetSelectedText;
         boolean throwOnGetExtractedText;
+        boolean returnNullExtractedText;
         boolean commitTextSucceeds = true;
         boolean returnNullSurroundingText;
         boolean absoluteWindowSelection;
@@ -511,6 +851,18 @@ public class SelectionCopyCutTest {
         boolean selectAllMutatesOnFailure;
         boolean throwOnSelectAll;
         boolean reverseSelectAll;
+        boolean nativeClipboardSupported;
+        boolean nativeCopyNoOp;
+        long nativeCopyDelayMillis;
+        boolean copyShortcutSupported;
+        int copyShortcutCalls;
+        boolean nativeClipboardMutatesOnFailure;
+        boolean throwOnNativeClipboard;
+        boolean deferSelectAllInBatch;
+        boolean pendingSelectAll;
+        int batchDepth;
+        int nativeClipboardCalls;
+        int nativeClipboardCallsInBatch;
         int extractWindowStart = -1;
         int extractWindowLength;
         int selectedTextLimit = -1;
@@ -557,6 +909,7 @@ public class SelectionCopyCutTest {
             if (throwOnGetExtractedText) {
                 throw new RuntimeException("remote failure");
             }
+            if (returnNullExtractedText) return null;
             if (extractOverride != null) {
                 return extractOverride;
             }
@@ -596,14 +949,60 @@ public class SelectionCopyCutTest {
 
         @Override
         public boolean performContextMenuAction(int id) {
+            if (id == android.R.id.copy || id == android.R.id.cut) {
+                nativeClipboardCalls++;
+                if (batchDepth > 0) nativeClipboardCallsInBatch++;
+                if (id == android.R.id.copy && nativeCopyNoOp) return nativeClipboardSupported;
+                if (id == android.R.id.copy && nativeCopyDelayMillis > 0) {
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> writeNativeClipboard(id), nativeCopyDelayMillis);
+                    return nativeClipboardSupported;
+                }
+                if (nativeClipboardSupported || nativeClipboardMutatesOnFailure) {
+                    if (!writeNativeClipboard(id)) return false;
+                }
+                if (throwOnNativeClipboard) throw new RuntimeException("native clipboard unavailable");
+                return nativeClipboardSupported;
+            }
             if (id != android.R.id.selectAll) return false;
             selectAllCalls++;
             if (selectAllSucceeds || selectAllMutatesOnFailure) {
-                Selection.setSelection(editable, reverseSelectAll ? editable.length() : 0,
-                        reverseSelectAll ? 0 : editable.length());
+                if (deferSelectAllInBatch && batchDepth > 0) pendingSelectAll = true;
+                else applySelectAll();
             }
             if (throwOnSelectAll) throw new RuntimeException("select all unavailable");
             return selectAllSucceeds;
+        }
+
+        private boolean writeNativeClipboard(int id) {
+            int a = Selection.getSelectionStart(editable);
+            int b = Selection.getSelectionEnd(editable);
+            if (a < 0 || b < 0 || a == b) return false;
+            int start = Math.min(a, b);
+            int end = Math.max(a, b);
+            ClipboardManager clipboard = (ClipboardManager) org.robolectric.RuntimeEnvironment
+                    .getApplication().getSystemService(Context.CLIPBOARD_SERVICE);
+            clipboard.setPrimaryClip(ClipData.newPlainText("native", editable.subSequence(start, end)));
+            if (id == android.R.id.cut) {
+                editable.delete(start, end);
+                Selection.setSelection(editable, start);
+            }
+            return true;
+        }
+
+        @Override public boolean sendKeyEvent(KeyEvent event) {
+            if (event.getKeyCode() == KeyEvent.KEYCODE_C && event.isCtrlPressed()) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    copyShortcutCalls++;
+                    if (copyShortcutSupported) return writeNativeClipboard(android.R.id.copy);
+                }
+                return copyShortcutSupported;
+            }
+            return false;
+        }
+
+        private void applySelectAll() {
+            Selection.setSelection(editable, reverseSelectAll ? editable.length() : 0,
+                    reverseSelectAll ? 0 : editable.length());
         }
 
         @Override
@@ -647,12 +1046,18 @@ public class SelectionCopyCutTest {
         @Override
         public boolean beginBatchEdit() {
             beginBatchCalls++;
+            batchDepth++;
             return true;
         }
 
         @Override
         public boolean endBatchEdit() {
             endBatchCalls++;
+            batchDepth--;
+            if (batchDepth == 0 && pendingSelectAll) {
+                pendingSelectAll = false;
+                applySelectAll();
+            }
             return true;
         }
     }

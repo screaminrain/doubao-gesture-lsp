@@ -26,6 +26,10 @@ public final class KeyMap {
         return kbdType == 5 || kbdType == 8 || kbdType == 9 || kbdType == 10;
     }
 
+    public static boolean isEnglishBoard(int kbdType) {
+        return kbdType == 2;
+    }
+
     public static boolean isSupportedBoard(int kbdType) {
         return kbdType == 0 || kbdType == 1 || kbdType == 2 || kbdType == 7 || kbdType == 11;
     }

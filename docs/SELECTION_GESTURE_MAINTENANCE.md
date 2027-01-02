@@ -1,10 +1,10 @@
 # 豆包下滑手势「滑移 / 滑选」功能维护说明
 
-> 当前实现基线为 `2.1.59`（`versionCode 20069`）。
+> 当前实现基线为 `2.1.66`（`versionCode 20076`）。
 >
 > 项目位于 `C:\Users\Administrator\Desktop\豆包下滑LSP源码\DoubaoGestureLSP`。
 >
-> 本版源码与签名安装包对应 [v2.1.59 发布记录](https://github.com/screaminrain/doubao-gesture-lsp/releases/tag/v2.1.59)，尚未完成设备实测。测试数量、APK 大小和校验值见 §7.5。
+> 2.1.63 的全剪切已获用户实测确认，2.1.64 的全复制修复仍待用户验证。2.1.66 的应用图标按需加载、Root 多用户路径和启动队列优化见 [2.1.66 更新记录](CHANGELOG-2.1.66.md)；§7.5 保留 2.1.64 的构建记录。
 >
 > 本文保留 2.1.55 / 2.1.56 的故障分析，并说明当前手势、多指回放、长文本选区与构建维护方式。
 
@@ -52,7 +52,9 @@
 
 识别下滑后，`ACTION_UP` 调用 `SwipeManager.executeConfirmedSwipe`。滑移和滑选分别使用动作索引 7 和 8，拖动期间交给 `MoveSelectOverlay` 与 `MoveStepper`。
 
-识别上滑符号后，抬手时调用 `Bridge.commitText(symbol)`。有文字选区时直接替换选区，无选区时先通过 `stopInputAndCommitPinyin()` 结束拼音。
+识别上滑符号后，抬手时提交符号。有文字选区时通过 `Bridge.commitText(symbol)` 直接替换选区；无选区的英文键盘通过 `Bridge.commitSymbol(symbol)` 使用宿主符号流程，一起提交英文候选和符号。其他情况沿用先 `stopInputAndCommitPinyin()`、再 `commitText` 的流程。
+
+2.1.62 起，`KeyboardConfig.Key.symbol(kbdType)` 与 `display(kbdType)` 在英文键盘（类型 2）返回缓存的英文标点变体。中文模式返回原配置，不覆盖偏好。键帽绘制和上滑识别必须使用同一套选择规则。
 
 宿主已收到普通 `DOWN` 而模块接管手势时，使用对应的 `ACTION_CANCEL` 结束宿主触摸。原始 `DOWN` 仍在扣留时，直接消费后续事件。拖动层结束时发送 `Shift` 的 `ACTION_UP`，避免残留选择状态。
 
@@ -169,13 +171,41 @@ Android 标准规定 `selectionStart` 与 `selectionEnd` 相对提取窗口，�
 
 `selectBefore` 使用原锚点的绝对位置设置从 0 到锚点的选区。`selectAfter` 与 `moveToTextEnd` 使用相同的全文尾部确认流程，分别选到文尾或收拢到文尾。最终范围被编辑器拒绝时尽力恢复原选区。
 
-微信全复制继续使用原生全选与复制分支。此次长文本修复没有更改普通 `Copy`、`Cut` 的操作路径。
+2.1.63 起，全复制与全剪切优先使用 §4.7 的原生操作通道；本节的全文读取与文尾验证仍用于兼容回退、选后和段后。普通 `Copy`、`Cut` 的操作路径不变。
 
 ### 4.5 绘制缓存与系统色
 
 配置变化时由 `Bridge` 更换 `KeyboardConfig` 快照，各键样式按需解析并复用。普通点按复用键盘类型和键位，不在每次按下时重新枚举宿主状态。
 
 系统 Monet 色支持 `accent1/2/3`、`neutral1/2` 五组和 13 个色阶，色阶索引 3 对应 100。上滑符号通过 `Key.color(dark)` 取色，全局颜色在配置快照内共享。壁纸通知调用 `PaletteColors.invalidate()` 与 `ThemeManager.invalidateSwipeLabels()`，昼夜切换也刷新相应颜色缓存。稳定绘制期间不重复读取偏好、解析颜色或查询系统色资源。
+
+### 4.6 英文候选被上滑符号覆盖、标点不随语言切换，修复于 2.1.62
+
+宿主 `stopInputAndCommitPinyin()` 在英文模式下直接返回，因此不能用它结束英文候选。随后直接 `commitText` 会覆盖预编辑。无选区的英文上滑改用 `KeyboardJni.commitSymbol(String, boolean)`，让宿主处理候选与符号，第二参数为 `false`，不加入最近符号历史。有选区时禁止走该流程，以免刷新预编辑后丢失选区。
+
+`SwipeSymbols` 仅转换标点，`KeyboardConfig.Key` 按配置快照缓存英文提交值与显示值。检查标点切换时应同时覆盖 `replaceSwipeSymbol` 与上滑 `ACTION_MOVE` 对符号的读取，并确认切回中文仍使用原配置。
+
+详见 [2.1.62 更新记录](CHANGELOG-2.1.62.md)。
+
+### 4.7 部分应用全剪切只全选、全复制无效，修复于 2.1.63
+
+`performAllTextClipboardAction` 保存可读取的原始绝对选区，然后在批量编辑之外按顺序发出原生全选与复制/剪切。全文读取接口不可用不再阻止原生操作；可用的原选区在复制后或失败时尽力恢复，保留方向。成功剪切使用应用自身收拢后的光标。
+
+原生全选返回假时，仅当前后文字均可读且为空、并能读取非空完整选区时继续。全选抛异常或无法确认已全选时停止。原生复制不支持时回退到既有 `copyAllToClipboard`；原生剪切只有明确返回假且操作前后的完整选区相同，才允许经 `readAllText` 校验全文并重新全选、复制和替换。抛异常或内容已经变化时不重复剪切。
+
+不向消息队列安排延迟删除，避免离开输入框后仍执行旧操作；原生路径不使用 `beginBatchEdit`，避免编辑器将全选更新延迟到批量结束。提取窗口和截断文本仍不能用于未经确认的手动删除。
+
+本修复属于 1.5.11+ 的 Java 运行时，1.5.10 兼容 dex 未修改。真机重点验证问题应用的短文本、多行长文本与正反选区，并回归微信等原来正常的输入框。
+
+### 4.8 全复制完成确认与异步恢复，补充于 2.1.64
+
+用户实测 2.1.63 的全剪切已恢复，全复制仍无效。旧原生复制路径把接口返回真视为完成，随即恢复选区；对于仅确认接收或异步执行的编辑器，可能没有剪贴板写入，或稍后只复制到已恢复的局部选区。新增回归测试可分别复现这两个缺口。
+
+`PendingCopyAll` 在发出复制指令前记录剪贴板快照并注册变化监听。检测到剪贴板更新后再恢复尚未变化的原选区。无更新时先等待 80 毫秒，补发一次 Ctrl+C，再等 160 毫秒；仍无结果且当前选区与快照一致时，经既有全文和文尾校验后手动写入。明确拒绝原生复制时允许提前尝试快捷键及校验读取。以上等待通过主线程任务完成，不阻塞线程。
+
+输入生命周期通过 `clearPasteUndo` 一并清理待处理复制；`RuntimeBootstrap` 在下一次键盘 `ACTION_DOWN` 经缓存方法调用取消入口。普通复制/剪切和新的全文动作也取消前一任务。选区或可读文本已改变时停止回退，不强行恢复旧光标。结束和取消均移除监听及排队任务。模块无法撤销应用内部已经排队的原生复制，但不会再向其发送旧的快捷键、全文读取或选区恢复。
+
+全剪切继续使用 §4.7 的原生剪切和校验回退，不进入异步复制任务。
 
 ## 5. 宿主锚点与排查
 
@@ -186,7 +216,7 @@ Android 标准规定 `selectionStart` 与 `selectionEnd` 相对提取窗口，�
 | `ImeService.M()` 与公开连接包装类 | 上屏与编辑操作 | `Bridge.resolveInputConnection` |
 | `ImeService.P`、`getInternalEditorIC()`、`KeyboardJni.hasPreedit()` | 输入框预编辑检测 | `Bridge.hasComposingPreeditInEditor` |
 | `ExtractedText` 与 `InputConnection` | 反向选区、长文本窗口和全文确认 | `FunctionManager` 的读取与范围方法 |
-| `preferAppClipboard` | 微信全复制原生兼容 | `CopyAll` 分支 |
+| `performAllTextClipboardAction`、`PendingCopyAll` | 原生全复制/全剪切、复制完成确认与校验回退 | `CopyAll`、`CutAll` 分支 |
 | `KV.drawText` Hook 标签 | 下滑标签和上滑符号绘制 | `HookPolicy` 与绘制 Hook |
 
 上滑数字变成滑选时先检查直接拖动方向条件和 `upwardLocked`。有选区时气泡消失，检查扣留条件是否仍同时要求输入框预编辑。完全不上屏时检查是否又对连接实现类反射调用 `commitText`。
@@ -195,12 +225,13 @@ Android 标准规定 `selectionStart` 与 `selectionEnd` 相对提取窗口，�
 
 ## 6. 自动化测试
 
-已记录的本地构建通过 144 项测试，失败、错误和跳过均为 0。测试数量与 §7.5 产物对应，后续重新构建时同步更新。
+已记录的本地构建通过 179 项测试，失败、错误和跳过均为 0。测试数量与 §7.5 产物对应，后续重新构建时同步更新。
 
 | 测试类 | 覆盖重点 |
 | --- | --- |
-| `SelectionCopyCutTest` | 正反选区、标准窗口偏移、有限绝对坐标兼容、局部窗口与截断候选、全文尾部确认、选区恢复、选前选后和段后 |
+| `SelectionCopyCutTest` | 正反选区、窗口偏移、截断候选、全文确认、原生全复制/全剪切、不可读接口、批量延迟、复制异步完成、无效真返回、快捷键回退、取消与失败恢复，共 56 项 |
 | `BridgeCommitTextTest` | 包私有连接实现、接口提交与连接回退 |
+| `SwipeSymbolTest` | 英文候选与符号一起提交、输入框预编辑、中文回退、正反选区、取消与点按、标点转换、键帽显示和切回中文 |
 | `HeldGestureReplayTest` | 方向限制、上滑锁定、扣留条件、单指回放事件和 120 毫秒时长 |
 | `KeyboardHotPathTest` | 普通点按与多指透传、扣留多指完整回放、缺失入口、异常取消和剩余事件消费 |
 | `HostAnchorsCompatibilityTest` | Android 8 版本号读取、Android 9 长版本号与缺失宿主回退 |
@@ -235,7 +266,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\sign-release.ps1
 
 ### 7.3 版本同步
 
-升级版本时同步 `app/build.gradle` 的 `versionCode` 和 `versionName`、`UpdateChecker.CURRENT_VERSION`、README 标题、更新日志及维护文档。当前为 `20069` 与 `2.1.59`。`sign-release.ps1` 自动读取 Gradle 版本，无需手写脚本中的版本值。
+升级版本时同步 `app/build.gradle` 的 `versionCode` 和 `versionName`、`UpdateChecker.CURRENT_VERSION`、README 标题、更新日志及维护文档。当前为 `20076` 与 `2.1.66`。`sign-release.ps1` 自动读取 Gradle 版本，无需手写脚本中的版本值。
 
 ### 7.4 本地备份
 
@@ -249,14 +280,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\local-backup.ps1
 
 | 项目 | 记录 |
 | --- | --- |
-| 版本 | `2.1.59 / 20069` |
-| 签名 APK | `dist/DoubaoGestureLSP-2.1.59.apk` |
-| 测试通过数量 | `144` |
-| Release Lint | 0 错误，46 条警告 |
-| APK 字节数 | `336726` |
-| APK SHA-256 | `29e09b76535eefcdd3dea1f8817b5e14c749ab1057b0fcb1cf79201f2278894d` |
-| 发布记录 | [GitHub v2.1.59](https://github.com/screaminrain/doubao-gesture-lsp/releases/tag/v2.1.59) |
-| 设备实测 | 未进行 |
+| 版本 | `2.1.64 / 20074`（上一版构建记录） |
+| 签名 APK | `dist/DoubaoGestureLSP-2.1.64.apk` |
+| 测试通过数量 | `179` |
+| Release Lint | 0 错误，44 条警告 |
+| APK 字节数 | `344918` |
+| APK SHA-256 | `5d32d8bbea6a8d0fcbc02d3c95e369c6b100559e682b360d25fb0cceb0fea7fa` |
+| 构建记录 | [2.1.64 本地构建](CHANGELOG-2.1.64.md) |
+| 设备实测 | 2.1.63 全剪切已由用户确认；2.1.64 全复制待验证 |
 
 历史记录中的签名证书 SHA-256 为 `53e7b4c9a76b4fa767c8d1596aadab54b3d5d276ecf2e14596b98d105c25a7e8`。最终签名验证时核对证书一致性，覆盖安装依赖相同签名。
 

@@ -25,8 +25,8 @@ android {
         applicationId 'work.doubao.gesture'
         minSdk 26
         targetSdk 35
-        versionCode 20069
-        versionName '2.1.59'
+        versionCode 20076
+        versionName '2.1.66'
     }
 
     buildTypes {
@@ -61,6 +61,9 @@ android {
     }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += ["META-INF/**", "kotlin/**", "DebugProbesKt.bin"]
         }
@@ -81,9 +84,12 @@ android {
 def swipeJavaOutput = layout.buildDirectory.dir("generated/swipe-classes")
 def swipeJarDir = layout.buildDirectory.dir("generated/swipe")
 def swipeDexDir = layout.buildDirectory.dir("generated/swipe-res")
-def swipeBuildTools = new File(android.sdkDirectory, "build-tools/37.0.0")
-def swipeAndroidJar = new File(android.sdkDirectory, "platforms/android-37/android.jar")
-def swipeD8 = new File(swipeBuildTools, "d8.bat")
+def swipeBuildTools = new File(android.sdkDirectory, "build-tools/${android.buildToolsVersion}")
+def compilePlatform = android.compileSdkVersion.toString()
+if (!compilePlatform.startsWith("android-")) compilePlatform = "android-" + compilePlatform
+def swipeAndroidJar = new File(android.sdkDirectory, "platforms/${compilePlatform}/android.jar")
+def isWindows = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win")
+def swipeD8 = new File(swipeBuildTools, isWindows ? "d8.bat" : "d8")
 
 def compileSwipeJava = tasks.register("compileSwipeJava", JavaCompile) {
     source = fileTree("src/main/java") {
@@ -97,8 +103,18 @@ def compileSwipeJava = tasks.register("compileSwipeJava", JavaCompile) {
             "libs/shizuku-stub.jar")
     destinationDirectory.set(swipeJavaOutput)
     options.encoding = "UTF-8"
+    // Full recompiles only: the output is wiped below so deleted sources
+    // cannot leave stale classes behind, and incremental javac must not
+    // assume the previous class files are still present.
+    options.incremental = false
     sourceCompatibility = "17"
     targetCompatibility = "17"
+    doFirst {
+        // javac leaves .class files of deleted sources in this custom output
+        // directory. Clear it so removed runtime classes can never leak into
+        // swipe.dex when the incremental task runs again.
+        swipeJavaOutput.get().asFile.deleteDir()
+    }
 }
 
 def jarSwipeClasses = tasks.register("jarSwipeClasses", Jar) {

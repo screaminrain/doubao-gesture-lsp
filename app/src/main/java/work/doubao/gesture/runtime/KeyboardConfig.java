@@ -52,6 +52,7 @@ final class KeyboardConfig {
     static final class Key {
         static final Key EMPTY = new Key(java.util.Collections.emptyMap(), 0, null, null);
         final String action, symbol, display;
+        private final String englishSymbol, englishDisplay;
         final int offsetX, offsetY, size;
         final Integer light, dark;
         private final PaletteColors.Value lightValue, darkValue;
@@ -61,6 +62,8 @@ final class KeyboardConfig {
             action = custom != null ? custom : values.getOrDefault(String.valueOf(code), "");
             symbol = values.getOrDefault("swipe_symbol_" + code, "");
             display = values.getOrDefault("swipe_symbol_display_" + code, symbol);
+            englishSymbol = SwipeSymbols.forEnglish(symbol);
+            englishDisplay = SwipeSymbols.forEnglish(display);
             if (display.isEmpty()) {
                 offsetX = offsetY = size = 0;
                 light = dark = null;
@@ -75,6 +78,14 @@ final class KeyboardConfig {
             darkValue = PaletteColors.parse(values.get("swipe_symbol_color_dark_" + code), globalDark);
             light = lightValue == null ? null : lightValue.literal;
             dark = darkValue == null ? null : darkValue.literal;
+        }
+
+        String symbol(int kbdType) {
+            return KeyMap.isEnglishBoard(kbdType) ? englishSymbol : symbol;
+        }
+
+        String display(int kbdType) {
+            return KeyMap.isEnglishBoard(kbdType) ? englishDisplay : display;
         }
 
         private static int integer(String value) {

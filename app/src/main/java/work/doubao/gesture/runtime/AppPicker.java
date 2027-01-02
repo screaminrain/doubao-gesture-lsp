@@ -2,7 +2,6 @@ package work.doubao.gesture.runtime;
 
 import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -15,6 +14,7 @@ import android.graphics.Color;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
@@ -34,14 +34,24 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.lang.ref.WeakReference;
 import java.text.Collator;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Searchable "pick an installed app" dialog used by the per-key gesture
@@ -75,8 +85,10 @@ public final class AppPicker {
     private static final class Item {
         final String label;
         final String pkg;
-        final Drawable icon;
+        Drawable icon;
+        byte[] iconBlob;
         final String activity;
+        boolean iconLoaded;
 
         Item(String label, String pkg, Drawable icon) {
             this(label, pkg, icon, null);
@@ -86,7 +98,45 @@ public final class AppPicker {
             this.label = label;
             this.pkg = pkg;
             this.icon = icon;
+            this.iconBlob = null;
             this.activity = activity;
+            this.iconLoaded = true;
+        }
+
+        Item(String label, String pkg, byte[] iconBlob, String activity) {
+            this.label = label;
+            this.pkg = pkg;
+            this.icon = null;
+            this.iconBlob = iconBlob;
+            this.activity = activity;
+            this.iconLoaded = iconBlob != null && iconBlob.length > 0;
+        }
+
+        Item(String label, String pkg, String activity) {
+            this.label = label;
+            this.pkg = pkg;
+            this.icon = null;
+            this.iconBlob = null;
+            this.activity = activity;
+            this.iconLoaded = false;
+        }
+
+        Drawable icon(Context context) {
+            if (icon == null && iconBlob != null) {
+                icon = decodeIcon(context, iconBlob);
+            }
+            return icon;
+        }
+
+        boolean needsIcon() {
+            return !iconLoaded && icon == null
+                    && (iconBlob == null || iconBlob.length == 0);
+        }
+
+        void applyIcon(byte[] blob) {
+            icon = null;
+            iconBlob = blob == null || blob.length == 0 ? null : blob;
+            iconLoaded = true;
         }
 
         boolean matches(String query) {
@@ -97,9 +147,116 @@ public final class AppPicker {
         }
     }
 
+    private static final class RawItem {
+        final String label;
+        final String pkg;
+        final String activity;
+        final byte[] icon;
+
+        RawItem(String label, String pkg, byte[] icon, String activity) {
+            this.label = label;
+            this.pkg = pkg;
+            this.icon = icon;
+            this.activity = activity;
+        }
+    }
+
     private static final class Collector {
-        final List<Item> items = Collections.synchronizedList(new ArrayList<>());
+        final List<RawItem> items = Collections.synchronizedList(new ArrayList<>());
         final CountDownLatch done = new CountDownLatch(1);
+    }
+
+    private static final class IconLoader {
+        private static final int MAX_PENDING = 64;
+
+        private final Context appContext;
+        private final String token;
+        private final Handler main = new Handler(Looper.getMainLooper());
+        private final WeakReference<Adapter> adapterRef;
+        private final Object lock = new Object();
+        private final LinkedHashSet<String> pending = new LinkedHashSet<>();
+        private final Set<String> requested = new HashSet<>();
+        private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
+            Thread thread = new Thread(r, "doubao-app-icons");
+            thread.setDaemon(true);
+            return thread;
+        });
+        private boolean scheduled;
+        private volatile boolean closed;
+
+        IconLoader(Context context, String token, Adapter adapter) {
+            this.appContext = context;
+            this.token = token;
+            this.adapterRef = new WeakReference<>(adapter);
+        }
+
+        void request(String pkg) {
+            if (pkg == null || pkg.isEmpty()) return;
+            synchronized (lock) {
+                if (closed || requested.contains(pkg) || pending.size() >= MAX_PENDING) return;
+                requested.add(pkg);
+                pending.add(pkg);
+                if (!scheduled) {
+                    scheduled = true;
+                    try {
+                        executor.execute(this::drain);
+                    } catch (RuntimeException rejected) {
+                        scheduled = false;
+                        requested.remove(pkg);
+                        pending.remove(pkg);
+                    }
+                }
+            }
+        }
+
+        private void drain() {
+            while (true) {
+                final List<String> batch = new ArrayList<>(HostBridgeService.MAX_ICON_BATCH);
+                synchronized (lock) {
+                    if (closed || pending.isEmpty()) {
+                        scheduled = false;
+                        return;
+                    }
+                    Iterator<String> iterator = pending.iterator();
+                    while (iterator.hasNext()
+                            && batch.size() < HostBridgeService.MAX_ICON_BATCH) {
+                        batch.add(iterator.next());
+                        iterator.remove();
+                    }
+                }
+                final Map<String, byte[]> icons =
+                        HostBridgeClient.requestIcons(appContext, token, batch);
+                if (closed) return;
+                main.post(() -> {
+                    if (closed) return;
+                    Adapter adapter = adapterRef.get();
+                    if (adapter != null) adapter.applyIcons(batch, icons);
+                });
+            }
+        }
+
+        void close() {
+            synchronized (lock) {
+                if (closed) return;
+                closed = true;
+                pending.clear();
+                requested.clear();
+            }
+            executor.shutdownNow();
+        }
+    }
+
+    private static boolean isModuleSender(Context context, int uid) {
+        try {
+            String[] packages = context.getPackageManager().getPackagesForUid(uid);
+            if (packages == null) return false;
+            for (String name : packages) {
+                if ("work.doubao.gesture".equals(name)) return true;
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static int dp(Context context, int value) {
@@ -126,12 +283,23 @@ public final class AppPicker {
         if (!AppLauncher.hasRoot()) {
             return null;
         }
-        String command = "am broadcast --include-stopped-packages"
-                + " -n work.doubao.gesture/.runtime.AppListReceiver"
-                + " -a " + AppListReceiver.ACTION_DUMP + " >/dev/null 2>&1; "
-                + "i=0; while [ $i -lt 120 ]; do "
-                + "if [ -f " + AppListReceiver.FILE_PATH + " ]; then cat "
-                + AppListReceiver.FILE_PATH + "; break; fi; "
+        String filePath = HostBridgeClient.appListFilePath(context);
+        if (filePath == null || filePath.isEmpty()) {
+            Bridge.log("root app list: module file path unavailable");
+            return null;
+        }
+        String quotedPath = shellQuote(filePath);
+        AppLauncher.runSuCommand("rm -f " + quotedPath, 4);
+        // Remove the previous dump first: the wait loop below only checks that
+        // the file exists, so a stale file would otherwise be returned
+        // immediately and newly installed apps would never show up.
+        String token = UUID.randomUUID().toString();
+        if (!HostBridgeClient.requestAppList(context, token,
+                HostBridgeService.APP_LIST_WRITE_FILE)) {
+            return null;
+        }
+        String command = "file=" + quotedPath + "; i=0; while [ $i -lt 120 ]; do "
+                + "if [ -f \"$file\" ]; then cat \"$file\"; break; fi; "
                 + "sleep 0.25; i=$((i+1)); done";
         String json = AppLauncher.runSuCommand(command, 40);
         if (json == null) {
@@ -157,15 +325,15 @@ public final class AppPicker {
                 String pkg = entry.optString("pkg", null);
                 if (pkg == null || pkg.isEmpty()) continue;
                 String label = entry.optString("label", pkg);
-                Drawable icon = null;
+                byte[] iconBlob = null;
                 String encoded = entry.optString("icon", null);
                 if (encoded != null && !encoded.isEmpty()) {
                     try {
-                        icon = decodeIcon(context, Base64.decode(encoded, Base64.DEFAULT));
+                        iconBlob = Base64.decode(encoded, Base64.DEFAULT);
                     } catch (Throwable ignored) {
                     }
                 }
-                items.add(new Item(label, pkg, icon, entry.optString("activity", null)));
+                items.add(new Item(label, pkg, iconBlob, entry.optString("activity", null)));
             }
             Bridge.log("root app list: " + items.size() + " apps");
             return items.isEmpty() ? null : items;
@@ -175,12 +343,21 @@ public final class AppPicker {
         }
     }
 
+    static String shellQuote(String value) {
+        return "'" + value.replace("'", "'\\''") + "'";
+    }
+
     /** Module ContentProvider (needs the module package to be visible). */
     private static List<Item> queryProvider(Context context) {
         Cursor cursor = null;
         try {
-            cursor = context.getContentResolver()
-                    .query(AppListProvider.LIST_URI, null, null, null, null);
+            // Do not pull the icon blobs through the provider: hundreds of
+            // 96px PNGs can exceed the CursorWindow/Binder limit and fail the
+            // whole fallback.  The push channel still carries icons.
+            cursor = context.getContentResolver().query(AppListProvider.LIST_URI,
+                    new String[]{"_id", AppListProvider.COL_LABEL,
+                            AppListProvider.COL_PKG, AppListProvider.COL_ACTIVITY},
+                    null, null, null);
             if (cursor == null) {
                 Bridge.log("provider app list: null cursor");
                 return null;
@@ -266,10 +443,15 @@ public final class AppPicker {
         private final Context context;
         private final List<Item> all = new ArrayList<>();
         private final List<Item> shown = new ArrayList<>();
+        private IconLoader iconLoader;
         private String query = "";
 
         Adapter(Context context) {
             this.context = context;
+        }
+
+        void attachIconLoader(IconLoader loader) {
+            iconLoader = loader;
         }
 
         void setItems(List<Item> items) {
@@ -283,6 +465,16 @@ public final class AppPicker {
             shown.clear();
             for (Item item : all) {
                 if (item.matches(query)) shown.add(item);
+            }
+            notifyDataSetChanged();
+        }
+
+        void applyIcons(List<String> requested, Map<String, byte[]> icons) {
+            Set<String> packages = new HashSet<>(requested);
+            for (Item item : all) {
+                if (packages.contains(item.pkg) && !item.iconLoaded) {
+                    item.applyIcon(icons.get(item.pkg));
+                }
             }
             notifyDataSetChanged();
         }
@@ -302,42 +494,67 @@ public final class AppPicker {
             return position;
         }
 
+        private static final class Holder {
+            final ImageView icon;
+            final TextView label;
+            final TextView pkg;
+
+            Holder(ImageView icon, TextView label, TextView pkg) {
+                this.icon = icon;
+                this.label = label;
+                this.pkg = pkg;
+            }
+        }
+
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
-            LinearLayout row = new LinearLayout(context);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(context, 8), dp(context, 8), dp(context, 8), dp(context, 8));
+            LinearLayout row;
+            Holder holder;
+            if (convertView instanceof LinearLayout && convertView.getTag() instanceof Holder) {
+                row = (LinearLayout) convertView;
+                holder = (Holder) convertView.getTag();
+            } else {
+                row = new LinearLayout(context);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(context, 8), dp(context, 8), dp(context, 8), dp(context, 8));
+
+                ImageView icon = new ImageView(context);
+                LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(context, 40), dp(context, 40));
+                iconLp.rightMargin = dp(context, 12);
+                icon.setLayoutParams(iconLp);
+                row.addView(icon);
+
+                LinearLayout texts = new LinearLayout(context);
+                texts.setOrientation(LinearLayout.VERTICAL);
+                texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                TextView label = new TextView(context);
+                label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                label.setTextColor(Color.rgb(32, 36, 43));
+                label.setSingleLine(true);
+                texts.addView(label);
+
+                TextView pkg = new TextView(context);
+                pkg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                pkg.setTextColor(Color.rgb(108, 116, 128));
+                pkg.setSingleLine(true);
+                texts.addView(pkg);
+
+                row.addView(texts);
+                holder = new Holder(icon, label, pkg);
+                row.setTag(holder);
+            }
 
             Item item = getItem(position);
-
-            ImageView icon = new ImageView(context);
-            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(context, 40), dp(context, 40));
-            iconLp.rightMargin = dp(context, 12);
-            icon.setLayoutParams(iconLp);
-            if (item.icon != null) icon.setImageDrawable(item.icon);
-            row.addView(icon);
-
-            LinearLayout texts = new LinearLayout(context);
-            texts.setOrientation(LinearLayout.VERTICAL);
-            texts.setLayoutParams(new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            TextView label = new TextView(context);
-            label.setText(item.label);
-            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-            label.setTextColor(Color.rgb(32, 36, 43));
-            label.setSingleLine(true);
-            texts.addView(label);
-
-            TextView pkg = new TextView(context);
-            pkg.setText(item.pkg);
-            pkg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            pkg.setTextColor(Color.rgb(108, 116, 128));
-            pkg.setSingleLine(true);
-            texts.addView(pkg);
-
-            row.addView(texts);
+            Drawable icon = item.icon(context);
+            holder.icon.setImageDrawable(icon);
+            if (icon == null && item.needsIcon() && iconLoader != null) {
+                iconLoader.request(item.pkg);
+            }
+            holder.label.setText(item.label);
+            holder.pkg.setText(item.pkg);
             return row;
         }
     }
@@ -365,21 +582,45 @@ public final class AppPicker {
                             final PickedCallback callback) {
         if (context == null || target == null) return;
         try {
+            final Context appContext = context.getApplicationContext() == null
+                    ? context : context.getApplicationContext();
+            final String requestToken = UUID.randomUUID().toString();
+            final AtomicBoolean cancelled = new AtomicBoolean();
+            final Thread[] workerThread = new Thread[1];
             final Adapter adapter = new Adapter(context);
+            final IconLoader iconLoader = new IconLoader(appContext, requestToken, adapter);
+            adapter.attachIconLoader(iconLoader);
             final Collector collector = new Collector();
 
             final BroadcastReceiver receiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context ctx, Intent intent) {
                     if (intent == null || intent.getAction() == null) return;
+                    if (!requestToken.equals(
+                            intent.getStringExtra(AppListReceiver.EXTRA_TOKEN))) return;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        int sender = getSentFromUid();
+                        if (sender >= 0 && !isModuleSender(appContext, sender)) return;
+                    }
                     if (AppListReceiver.ACTION_ITEM.equals(intent.getAction())) {
                         String pkg = intent.getStringExtra(AppListReceiver.EXTRA_PKG);
                         if (pkg == null || pkg.isEmpty()) return;
                         String label = intent.getStringExtra(AppListReceiver.EXTRA_LABEL);
                         byte[] icon = intent.getByteArrayExtra(AppListReceiver.EXTRA_ICON);
                         String activity = intent.getStringExtra(AppListReceiver.EXTRA_ACTIVITY);
-                        collector.items.add(new Item(label == null ? pkg : label, pkg,
-                                decodeIcon(context, icon), activity));
+                        collector.items.add(new RawItem(label == null ? pkg : label, pkg, icon, activity));
+                    } else if (AppListReceiver.ACTION_BATCH.equals(intent.getAction())) {
+                        ArrayList<Bundle> batch = intent.getParcelableArrayListExtra(AppListReceiver.EXTRA_BATCH);
+                        if (batch == null) return;
+                        for (Bundle entry : batch) {
+                            if (entry == null) continue;
+                            String pkg = entry.getString(AppListReceiver.EXTRA_PKG);
+                            if (pkg == null || pkg.isEmpty()) continue;
+                            String label = entry.getString(AppListReceiver.EXTRA_LABEL);
+                            byte[] icon = entry.getByteArray(AppListReceiver.EXTRA_ICON);
+                            String activity = entry.getString(AppListReceiver.EXTRA_ACTIVITY);
+                            collector.items.add(new RawItem(label == null ? pkg : label, pkg, icon, activity));
+                        }
                     } else if (AppListReceiver.ACTION_DONE.equals(intent.getAction())) {
                         collector.done.countDown();
                     }
@@ -390,12 +631,13 @@ public final class AppPicker {
             try {
                 IntentFilter filter = new IntentFilter();
                 filter.addAction(AppListReceiver.ACTION_ITEM);
+                filter.addAction(AppListReceiver.ACTION_BATCH);
                 filter.addAction(AppListReceiver.ACTION_DONE);
                 // Replies cross from the module's :applist process into the host IME.
                 // API 26 added this overload, with implicit export before API 33.
                 int receiverFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                         ? Context.RECEIVER_EXPORTED : 0;
-                context.registerReceiver(receiver, filter, receiverFlags);
+                appContext.registerReceiver(receiver, filter, receiverFlags);
                 registered = true;
             } catch (Throwable error) {
                 Bridge.logError("register app list receiver", error);
@@ -468,9 +710,13 @@ public final class AppPicker {
             });
 
             dialog.setOnDismissListener(d -> {
+                cancelled.set(true);
+                iconLoader.close();
+                Thread worker = workerThread[0];
+                if (worker != null) worker.interrupt();
                 if (canUnregister) {
                     try {
-                        context.unregisterReceiver(receiver);
+                        appContext.unregisterReceiver(receiver);
                     } catch (Throwable ignored) {
                     }
                 }
@@ -479,67 +725,77 @@ public final class AppPicker {
             dialog.show();
 
             final Handler main = new Handler(Looper.getMainLooper());
-            new Thread(() -> {
+            Thread worker = new Thread(() -> {
+                workerThread[0] = Thread.currentThread();
+                if (cancelled.get()) return;
                 List<Item> items = null;
                 String source = "";
                 try {
-                    // 1) push channel: module process broadcasts every app back
                     if (canUnregister) {
-                        try {
-                            Intent trigger = new Intent(AppListReceiver.ACTION_DUMP);
-                            trigger.setComponent(new ComponentName("work.doubao.gesture",
-                                    "work.doubao.gesture.runtime.AppListReceiver"));
-                            trigger.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
-                            trigger.putExtra(AppListReceiver.EXTRA_REPLY_TO, context.getPackageName());
-                            context.sendBroadcast(trigger);
-                        } catch (Throwable error) {
-                            Bridge.logError("trigger app dump", error);
-                        }
-                        boolean finished = collector.done.await(8, TimeUnit.SECONDS);
+                        boolean accepted = HostBridgeClient.requestAppList(
+                                appContext, requestToken, HostBridgeService.APP_LIST_PUSH);
+                        boolean finished = accepted
+                                && collector.done.await(8, TimeUnit.SECONDS);
+                        if (cancelled.get()) return;
                         if (!collector.items.isEmpty()) {
-                            items = new ArrayList<>(collector.items);
+                            List<RawItem> raw;
+                            synchronized (collector.items) {
+                                raw = new ArrayList<>(collector.items);
+                            }
+                            List<Item> pushed = new ArrayList<>(raw.size());
+                            for (RawItem entry : raw) {
+                                pushed.add(new Item(entry.label, entry.pkg,
+                                        entry.icon, entry.activity));
+                            }
+                            items = pushed;
                             source = finished ? "模块推送" : "模块推送（未完整）";
                         } else {
                             Bridge.log("push app list: no items (finished=" + finished + ")");
                         }
                     }
-                    // 2) root file channel
+                    if (cancelled.get()) return;
                     if (items == null || items.isEmpty()) {
-                        List<Item> root2 = queryRootDump(context);
+                        List<Item> root2 = queryRootDump(appContext);
                         if (root2 != null && !root2.isEmpty()) {
                             items = root2;
                             source = "root";
                         }
                     }
-                    // 3) provider
+                    if (cancelled.get()) return;
                     if (items == null || items.isEmpty()) {
-                        List<Item> provider = queryProvider(context);
+                        List<Item> provider = queryProvider(appContext);
                         if (provider != null && !provider.isEmpty()) {
                             items = provider;
                             source = "Provider";
                         }
                     }
-                    // 4) local
+                    if (cancelled.get()) return;
                     if (items == null || items.isEmpty()) {
-                        items = queryLocal(context);
+                        items = queryLocal(appContext);
                         source = "本进程（受可见性限制）";
                     }
                     sortItems(items);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
                 } catch (Throwable error) {
+                    if (cancelled.get()) return;
                     Bridge.logError("load app list", error);
-                    items = queryLocal(context);
+                    items = queryLocal(appContext);
                     source = "本进程（加载异常）";
                 } finally {
                     if (canUnregister) {
                         try {
-                            context.unregisterReceiver(receiver);
+                            appContext.unregisterReceiver(receiver);
                         } catch (Throwable ignored) {
                         }
                     }
                 }
+                if (cancelled.get()) return;
                 final List<Item> finalItems = items == null ? new ArrayList<>() : items;
                 final String finalSource = source;
                 main.post(() -> {
+                    if (cancelled.get() || !dialog.isShowing()) return;
                     try {
                         adapter.setItems(finalItems);
                         if (finalItems.isEmpty()) {
@@ -557,7 +813,9 @@ public final class AppPicker {
                         Bridge.logError("apply app list", error);
                     }
                 });
-            }, "doubao-app-list").start();
+            }, "doubao-app-list");
+            worker.setDaemon(true);
+            worker.start();
         } catch (Throwable error) {
             Bridge.logError("show app picker", error);
         }

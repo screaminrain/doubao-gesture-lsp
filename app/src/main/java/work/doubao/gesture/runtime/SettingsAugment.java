@@ -8,6 +8,8 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -28,6 +30,7 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -48,10 +51,13 @@ public final class SettingsAugment {
     private static final int VERSION = 1;
     private static final int REQ_EXPORT = 0x4745;
     private static final int REQ_IMPORT = 0x4746;
+    private static final int REQ_NONE = -1;
     private static final int MAX_BACKUP_BYTES = 2 * 1024 * 1024;
 
-    private static volatile Activity pendingActivity;
-    private static volatile int pendingRequest;
+    private static volatile WeakReference<Activity> pendingActivity;
+    private static volatile int pendingRequest = REQ_NONE;
+    private static final java.util.concurrent.atomic.AtomicBoolean backupBusy =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private SettingsAugment() {
     }
@@ -297,11 +303,12 @@ public final class SettingsAugment {
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType("application/json");
             intent.putExtra(Intent.EXTRA_TITLE, "doubao-swipe-backup-" + stamp + ".json");
-            pendingActivity = activity;
+            pendingActivity = new WeakReference<>(activity);
             pendingRequest = REQ_EXPORT;
             activity.startActivityForResult(intent, REQ_EXPORT);
         } catch (Throwable error) {
             pendingActivity = null;
+            pendingRequest = REQ_NONE;
             toast(activity, "无法打开备份文件选择器：" + error.getClass().getSimpleName());
         }
     }
@@ -313,21 +320,24 @@ public final class SettingsAugment {
             intent.setType("*/*");
             intent.putExtra(Intent.EXTRA_MIME_TYPES,
                     new String[]{"application/json", "text/plain", "application/octet-stream"});
-            pendingActivity = activity;
+            pendingActivity = new WeakReference<>(activity);
             pendingRequest = REQ_IMPORT;
             activity.startActivityForResult(intent, REQ_IMPORT);
         } catch (Throwable error) {
             pendingActivity = null;
+            pendingRequest = REQ_NONE;
             toast(activity, "无法打开文件选择器：" + error.getClass().getSimpleName());
         }
     }
 
     /** Hooked from Activity.onActivityResult in the main target process. */
     public static boolean onActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {
-        if (activity == null || activity != pendingActivity) return false;
-        if (requestCode != pendingRequest) return false;
+        if (activity == null || pendingRequest == REQ_NONE || requestCode != pendingRequest) {
+            return false;
+        }
         int mode = requestCode;
         pendingActivity = null;
+        pendingRequest = REQ_NONE;
         if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
             return true;
         }
@@ -352,64 +362,105 @@ public final class SettingsAugment {
         return values;
     }
 
-    private static void exportTo(Activity activity, Uri uri) {
-        try {
-            JSONObject values = exportValues(activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE));
-            JSONObject root = new JSONObject();
-            root.put("includesMoveThresholds", true);
-            root.put("format", FORMAT);
-            root.put("version", VERSION);
-            root.put("exportedAt", new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(new Date()));
-            root.put("values", values);
-            byte[] bytes = root.toString(2).getBytes(StandardCharsets.UTF_8);
-            try (OutputStream out = activity.getContentResolver().openOutputStream(uri, "wt")) {
-                if (out == null) throw new IllegalStateException("无法写入所选文件");
-                out.write(bytes);
-                out.flush();
-            }
-            toast(activity, "已备份 " + values.length() + " 项下滑/上滑配置");
-        } catch (Throwable error) {
-            Bridge.logError("export swipe backup", error);
-            toast(activity, "备份失败：" + error.getMessage());
+    private static void exportTo(final Activity activity, final Uri uri) {
+        if (activity == null || uri == null) return;
+        if (!backupBusy.compareAndSet(false, true)) {
+            toast(activity, "正在处理上一次备份，请稍候");
+            return;
         }
+        final Context appContext = activity.getApplicationContext();
+        new Thread(() -> {
+            String message;
+            try {
+                // SAF document I/O, JSON building and preference reads run off
+                // the main thread; only the toast is posted back.
+                JSONObject values = exportValues(appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE));
+                JSONObject root = new JSONObject();
+                root.put("includesMoveThresholds", true);
+                root.put("format", FORMAT);
+                root.put("version", VERSION);
+                root.put("exportedAt", new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(new Date()));
+                root.put("values", values);
+                byte[] bytes = root.toString(2).getBytes(StandardCharsets.UTF_8);
+                try (OutputStream out = appContext.getContentResolver().openOutputStream(uri, "wt")) {
+                    if (out == null) throw new IllegalStateException("无法写入所选文件");
+                    out.write(bytes);
+                    out.flush();
+                }
+                message = "已备份 " + values.length() + " 项下滑/上滑配置";
+            } catch (Throwable error) {
+                Bridge.logError("export swipe backup", error);
+                message = "备份失败：" + error.getMessage();
+            } finally {
+                backupBusy.set(false);
+            }
+            final String text = message;
+            new Handler(Looper.getMainLooper()).post(() -> toast(appContext, text));
+        }, "doubao-backup-export").start();
     }
 
-    private static void importFrom(Activity activity, Uri uri) {
-        try {
-            byte[] bytes;
-            try (InputStream in = activity.getContentResolver().openInputStream(uri)) {
-                if (in == null) throw new IllegalStateException("无法读取所选文件");
-                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-                byte[] chunk = new byte[8192];
-                int n;
-                while ((n = in.read(chunk)) > 0) {
-                    if (buffer.size() + n > MAX_BACKUP_BYTES) {
-                        throw new IllegalStateException("备份文件过大");
-                    }
-                    buffer.write(chunk, 0, n);
-                }
-                bytes = buffer.toByteArray();
-            }
-            JSONObject root = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
-            if (!FORMAT.equals(root.optString("format"))) {
-                throw new IllegalArgumentException("不是豆包下滑手势的备份文件");
-            }
-            if (root.optInt("version", 0) != VERSION) {
-                throw new IllegalArgumentException("不支持的备份版本");
-            }
-            JSONObject values = root.optJSONObject("values");
-            if (values == null) throw new IllegalArgumentException("备份内容为空");
-
-            SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            int applied = restoreValues(prefs, values, root.optBoolean("includesMoveThresholds", false));
-            RuntimeBootstrap.reloadSwipeConfig();
-            toast(activity, "已恢复 " + applied + " 项配置");
-            // Rebuild the settings page so every restored value is visible.
-            activity.getWindow().getDecorView().post(activity::recreate);
-        } catch (Throwable error) {
-            Bridge.logError("import swipe backup", error);
-            toast(activity, "恢复失败：" + error.getMessage());
+    private static void importFrom(final Activity activity, final Uri uri) {
+        if (activity == null || uri == null) return;
+        if (!backupBusy.compareAndSet(false, true)) {
+            toast(activity, "正在处理上一次备份，请稍候");
+            return;
         }
+        final Context appContext = activity.getApplicationContext();
+        final WeakReference<Activity> activityRef = new WeakReference<>(activity);
+        new Thread(() -> {
+            String message;
+            boolean restored = false;
+            try {
+                byte[] bytes;
+                try (InputStream in = appContext.getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new IllegalStateException("无法读取所选文件");
+                    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                    byte[] chunk = new byte[8192];
+                    int n;
+                    while ((n = in.read(chunk)) > 0) {
+                        if (buffer.size() + n > MAX_BACKUP_BYTES) {
+                            throw new IllegalStateException("备份文件过大");
+                        }
+                        buffer.write(chunk, 0, n);
+                    }
+                    bytes = buffer.toByteArray();
+                }
+                JSONObject root = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+                if (!FORMAT.equals(root.optString("format"))) {
+                    throw new IllegalArgumentException("不是豆包下滑手势的备份文件");
+                }
+                if (root.optInt("version", 0) != VERSION) {
+                    throw new IllegalArgumentException("不支持的备份版本");
+                }
+                JSONObject values = root.optJSONObject("values");
+                if (values == null) throw new IllegalArgumentException("备份内容为空");
+
+                SharedPreferences prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                int applied = restoreValues(prefs, values, root.optBoolean("includesMoveThresholds", false));
+                RuntimeBootstrap.reloadSwipeConfig();
+                message = "已恢复 " + applied + " 项配置";
+                restored = true;
+            } catch (Throwable error) {
+                Bridge.logError("import swipe backup", error);
+                message = "恢复失败：" + error.getMessage();
+            } finally {
+                backupBusy.set(false);
+            }
+            final String text = message;
+            final boolean rebuild = restored;
+            new Handler(Looper.getMainLooper()).post(() -> {
+                toast(appContext, text);
+                if (rebuild) {
+                    try {
+                        Activity current = activityRef.get();
+                        if (current != null && !current.isFinishing() && !current.isDestroyed()) {
+                            current.recreate();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        }, "doubao-backup-import").start();
     }
 
     static int restoreValues(SharedPreferences prefs, JSONObject values, boolean includesMoveThresholds) {
@@ -458,15 +509,20 @@ public final class SettingsAugment {
         return "move_threshold_lr".equals(key) || "move_threshold_ud".equals(key);
     }
 
+    private static final java.util.regex.Pattern GLOBAL_SWIPE_KEY = java.util.regex.Pattern.compile(
+            "swipe_(label|symbol)_(offset_[xy]|size|color_(light|dark))");
+    private static final java.util.regex.Pattern NUMBERED_SWIPE_KEY = java.util.regex.Pattern.compile(
+            "(label|swipe_custom_command|swipe_open_app_(pkg|act|mode)|swipe_symbol(_display)?|swipe_(label|symbol)_(offset_[xy]|size|color_(light|dark)))_[0-9]{2}");
+
     static boolean isSwipeKey(String key) {
         if (key == null || key.isEmpty()) return false;
         if (MOVE_SPEED.equals(key) || moveThreshold(key) || "swipe_down_threshold".equals(key) || "show_swipe_label".equals(key)
                 || "number_symbol_bar_enabled".equals(key)) {
             return true;
         }
-        if (key.matches("swipe_(label|symbol)_(offset_[xy]|size|color_(light|dark))")) return true;
+        if (GLOBAL_SWIPE_KEY.matcher(key).matches()) return true;
         if (key.indexOf('_') >= 0) {
-            if (!key.matches("(label|swipe_custom_command|swipe_open_app_(pkg|act|mode)|swipe_symbol(_display)?|swipe_(label|symbol)_(offset_[xy]|size|color_(light|dark)))_[0-9]{2}")) return false;
+            if (!NUMBERED_SWIPE_KEY.matcher(key).matches()) return false;
             key = key.substring(key.lastIndexOf('_') + 1);
         }
         try {
@@ -477,9 +533,9 @@ public final class SettingsAugment {
         }
     }
 
-    private static void toast(Activity activity, String message) {
+    private static void toast(Context context, String message) {
         try {
-            Toast.makeText(activity, message, Toast.LENGTH_LONG).show();
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show();
         } catch (Throwable ignored) {
         }
     }

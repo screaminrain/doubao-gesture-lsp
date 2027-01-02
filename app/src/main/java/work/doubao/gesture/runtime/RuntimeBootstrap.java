@@ -66,6 +66,7 @@ public final class RuntimeBootstrap {
 
     private static Method mHandleSwipe;
     private static Method mExecuteSwipe;
+    private static Method mCancelPendingCopyAll;
     private static Method mMoveStep;
     private static Method mResetDrag, mDragTo;
     private static Method mHostKeyAt;
@@ -415,8 +416,9 @@ public final class RuntimeBootstrap {
         if (ownerArea > 0 && rectArea * 100L > ownerArea * 90L) return;
         if (rect.centerY() > ownerRect.top + ownerRect.height() * 0.66f) return;
         KeyboardConfig.Key style = config.key(entry.code);
-        if (style.display.isEmpty() || style.display.equals(original)) return;
-        param.args[0] = style.display;
+        String display = style.display(kbdType);
+        if (display.isEmpty() || display.equals(original)) return;
+        param.args[0] = display;
         if (style.offsetX != 0 || style.offsetY != 0) {
             Rect destination = new Rect(rect);
             destination.offset(style.offsetX, style.offsetY);
@@ -500,6 +502,10 @@ public final class RuntimeBootstrap {
                                         XC_MethodHook.MethodHookParam param) {
         TouchState state = touchState(view);
         int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN && mCancelPendingCopyAll != null) {
+            try { mCancelPendingCopyAll.invoke(null); }
+            catch (Throwable error) { Bridge.logError("cancel pending copy", unwrap(error)); }
+        }
         if (action == MotionEvent.ACTION_POINTER_DOWN || (state.multiTouch && action != MotionEvent.ACTION_DOWN)) {
             if (!state.multiTouch) {
                 state.multiTouch = true;
@@ -636,7 +642,7 @@ public final class RuntimeBootstrap {
                 return;
             }
             if (dy < 0 && -dy >= threshold) {
-                String symbol = state.key.symbol;
+                String symbol = state.key.symbol(state.kbdType);
                 if (!symbol.isEmpty() && !"none".equals(symbol)) {
                     state.consumed = true;
                     state.direction = TouchState.DIRECTION_UP_SYMBOL;
@@ -664,6 +670,7 @@ public final class RuntimeBootstrap {
             if (state.consumed) {
                 int direction = state.direction;
                 int code = state.code;
+                int kbdType = state.kbdType;
                 String symbol = state.symbol;
                 removeMoveOverlay(state);
                 state.reset();
@@ -679,10 +686,16 @@ public final class RuntimeBootstrap {
                     // commitText(symbol, 1) natively replaces a selected range.
                     // Clearing native preedit while text is selected can collapse
                     // or rewrite the selection before the symbol is committed.
-                    if (shouldStopInputBeforeSymbolCommit(Bridge.hasTextSelection())) {
-                        Bridge.stopInputAndCommitPinyin();
+                    boolean finishInput = shouldStopInputBeforeSymbolCommit(Bridge.hasTextSelection());
+                    // stopInputAndCommitPinyin() deliberately skips English. A direct
+                    // editor commit would replace its composing letters with the symbol.
+                    // The native symbol API commits the pending English and symbol together.
+                    boolean committedByHost = finishInput && KeyMap.isEnglishBoard(kbdType)
+                            && Bridge.commitSymbol(symbol);
+                    if (!committedByHost) {
+                        if (finishInput) Bridge.stopInputAndCommitPinyin();
+                        Bridge.commitText(symbol);
                     }
-                    Bridge.commitText(symbol);
                     Bridge.resetCurrentKeycode();
                 }
                 if (maySwitchBoard) Bridge.invalidateKbdType();
@@ -1106,6 +1119,8 @@ public final class RuntimeBootstrap {
     private static void installPasteLifecycle() throws Exception {
         if (mExecuteSwipe == null) return;
         Method clear = Class.forName("swipe.FunctionManager", true, swipeLoader).getMethod("clearPasteUndo");
+        mCancelPendingCopyAll = Class.forName("swipe.FunctionManager", true, swipeLoader)
+                .getMethod("cancelPendingCopyAll");
         Class<?> ime = Class.forName("com.bytedance.android.doubaoime.ImeService", false, targetLoader);
         XC_MethodHook reset = new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
@@ -1596,26 +1611,36 @@ public final class RuntimeBootstrap {
     private static void installClipboardMoveToTopHook() throws Exception {
         final Class<?> listenerClass = findClipboardClickListenerClass();
         Method onClick = listenerClass.getDeclaredMethod("onClick", View.class);
+        // Resolve the listener fields and host classes once instead of on
+        // every clipboard row click.
+        final Field holderField = findField(listenerClass, "b");
+        final Field adapterField = findField(listenerClass, "a");
+        final Class<?> adapterCls = Class.forName(
+                "com.bytedance.android.input.keyboard.ClipboardHistory.ClipboardHistoryItemAdapter",
+                true, targetLoader);
+        final Class<?> holderCls = Class.forName(
+                "com.bytedance.android.input.keyboard.ClipboardHistory.ClipboardHistoryItemAdapter$ItemHolder",
+                true, targetLoader);
+        Method resolvedMove = null;
+        if (themeManagerClass != null && holderField != null && adapterField != null) {
+            try {
+                resolvedMove = themeManagerClass.getMethod("moveClipboardToTop", holderCls, adapterCls);
+            } catch (Throwable error) {
+                Bridge.logError("clipboard move-to-top anchor", error);
+            }
+        }
+        final Method moveMethod = resolvedMove;
         XposedBridge.hookMethod(onClick, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 try {
                     if (!"true".equals(Bridge.getConfig("clipboard_move_to_top"))) return;
-                    Object holderField = getFieldIfPresent(param.thisObject, "b");
-                    if (holderField == null) return;
-                    Field adapterField = findField(param.thisObject.getClass(), "a");
-                    if (adapterField == null) return;
+                    if (moveMethod == null || holderField == null || adapterField == null) return;
+                    Object holder = holderField.get(param.thisObject);
+                    if (holder == null) return;
                     Object adapter = adapterField.get(param.thisObject);
-                    Class<?> adapterCls = Class.forName(
-                            "com.bytedance.android.input.keyboard.ClipboardHistory.ClipboardHistoryItemAdapter",
-                            true, targetLoader);
-                    Class<?> holderCls = Class.forName(
-                            "com.bytedance.android.input.keyboard.ClipboardHistory.ClipboardHistoryItemAdapter$ItemHolder",
-                            true, targetLoader);
-                    Object holder = holderField;
                     if (!adapterCls.isInstance(adapter) || !holderCls.isInstance(holder)) return;
-                    themeManagerClass.getMethod("moveClipboardToTop", holderCls, adapterCls)
-                            .invoke(null, holder, adapter);
+                    moveMethod.invoke(null, holder, adapter);
                 } catch (Throwable error) {
                     Bridge.logError("clipboard move-to-top", unwrap(error));
                 }
@@ -1639,13 +1664,15 @@ public final class RuntimeBootstrap {
 
         Class<?> clickClass = findCommonPhraseClickClass();
         Method onClick = clickClass.getDeclaredMethod("onClick", View.class);
+        // The listener fields never move; resolve them once at install time
+        // instead of walking the class hierarchy on every common-phrase tap.
+        final Field bField = findField(clickClass, "b");
+        final Field cField = findField(clickClass, "c");
         XposedBridge.hookMethod(onClick, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 try {
                     if (!"true".equals(Bridge.getConfig("common_phrase_auto_close"))) return;
-                    Field bField = findField(param.thisObject.getClass(), "b");
-                    Field cField = findField(param.thisObject.getClass(), "c");
                     if (bField == null || cField == null) return;
                     Object first = bField.get(param.thisObject);
                     Object second = cField.get(param.thisObject);
@@ -1766,17 +1793,6 @@ public final class RuntimeBootstrap {
         return null;
     }
 
-    private static Object getFieldIfPresent(Object target, String name) {
-        if (target == null) return null;
-        Field f = findField(target.getClass(), name);
-        if (f == null) return null;
-        try {
-            return f.get(target);
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
     private static Field findField(Class<?> type, String name) {
         for (Class<?> c = type; c != null; c = c.getSuperclass()) {
             try {
@@ -1801,7 +1817,7 @@ public final class RuntimeBootstrap {
                 prefs.edit()
                         .putString("landscape_numeric_initialized", "true")
                         .putString("landscape_numeric_fullwidth", "true")
-                        .commit();
+                        .apply();
                 Bridge.log("landscape numeric full-width default enabled");
             }
         } catch (Throwable error) {
@@ -1816,6 +1832,10 @@ public final class RuntimeBootstrap {
         final Class<?> jniClass = Class.forName("com.bytedance.android.doubaoime.KeyboardJni", true, targetLoader);
         Method notify = jniClass.getDeclaredMethod("notifyCandidateBarSymbolRecent",
                 boolean.class, String[].class, String[].class, boolean.class);
+        // Resolve these once: this hook fires on every recent-symbol update and
+        // used to re-run two getMethod() lookups inside the callback.
+        final Method getJni = jniClass.getMethod("getKeyboardJni");
+        final Method closeRecentSymbol = jniClass.getMethod("onCandidateBarRecentSymbolClose");
         XposedBridge.hookMethod(notify, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
@@ -1829,10 +1849,9 @@ public final class RuntimeBootstrap {
                         lastRecentSymbolNativeCloseAt = now;
                         closingRecentSymbol.set(Boolean.TRUE);
                         try {
-                            Method getJni = jniClass.getMethod("getKeyboardJni");
                             Object jni = getJni.invoke(null);
                             if (jni != null) {
-                                jniClass.getMethod("onCandidateBarRecentSymbolClose").invoke(jni);
+                                closeRecentSymbol.invoke(jni);
                             }
                         } finally {
                             closingRecentSymbol.remove();

@@ -57,6 +57,8 @@ def check_member(root: Path, cls_suffix: str, label: str, pattern: str,
 def check_java(root: Path) -> None:
     check_member(root, "doubaoime/ImeApplication.smali", "ImeApplication.onCreate",
                  r"^\.method public final onCreate\(\)V\s*$")
+    check_member(root, "doubaoime/KeyboardJni.smali", "KeyboardJni.commitSymbol",
+                 r"^\.method public native commitSymbol\(Ljava/lang/String;Z\)V\s*$")
     check_member(root, "settings/AboutFragment.smali", "AboutFragment.onCreateView",
                  r"^\.method public final onCreateView\(Landroid/view/LayoutInflater;Landroid/view/ViewGroup;Landroid/os/Bundle;\)Landroid/view/View;")
 

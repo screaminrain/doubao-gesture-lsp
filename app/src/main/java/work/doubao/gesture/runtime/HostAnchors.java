@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Resolves host classes, methods, fields and resource ids across Doubao IME
@@ -22,7 +23,17 @@ public final class HostAnchors {
     public static final String TARGET_PACKAGE = "com.bytedance.android.doubaoime";
 
     private static final Map<String, Method> METHOD_CACHE = new HashMap<>();
-    private static final Map<String, Field> FIELD_CACHE = new HashMap<>();
+    /**
+     * Field lookups used on every gesture/action path (isTranslateBoxVisible,
+     * TextEditPanel).  They are keyed by the concrete host Class, read
+     * lock-free from ConcurrentHashMap, and never rebuild a string key.
+     * MISSING_FIELD records a failed lookup so it is not retried on every call.
+     */
+    private static final Object MISSING_FIELD = new Object();
+    private static final Map<Class<?>, Object> ROOT_FIELD_CACHE = new ConcurrentHashMap<>();
+    private static final Map<Class<?>, Object> KEYBOARD_FIELD_CACHE = new ConcurrentHashMap<>();
+    private static final Map<Class<?>, Object> PHRASE_FIELD_CACHE = new ConcurrentHashMap<>();
+    private static final Map<Class<?>, Object> TRANSLATE_FIELD_CACHE = new ConcurrentHashMap<>();
 
     private HostAnchors() {
     }
@@ -182,100 +193,87 @@ public final class HostAnchors {
         }
     }
 
-    private static Field cachedField(String key, Field value) {
-        synchronized (FIELD_CACHE) {
-            FIELD_CACHE.put(key, value);
-            return value;
-        }
+    private static Field cachedField(Map<Class<?>, Object> cache, Class<?> type, Field field) {
+        Object value = field != null ? field : MISSING_FIELD;
+        Object previous = cache.putIfAbsent(type, value);
+        return previous instanceof Field ? (Field) previous : (previous == null ? field : null);
     }
 
     /** Main InputViewRoot field on InputView: d (1.5.11) -> h (1.5.13). */
     public static Object mainInputViewRoot(Object inputView) {
         if (inputView == null) return null;
-        String key = inputView.getClass().getName() + "#mainInputViewRoot";
-        Field f;
-        synchronized (FIELD_CACHE) {
-            if (FIELD_CACHE.containsKey(key)) f = FIELD_CACHE.get(key);
-            else {
-                f = null;
-                String[] order = inputView instanceof android.view.View
-                        && isAtLeast(((android.view.View) inputView).getContext(), 100512000)
-                        ? new String[]{"h", "d"} : new String[]{"d", "h"};
-                for (String name : order) {
-                    try {
-                        Field c = inputView.getClass().getDeclaredField(name);
-                        if (c.getType().getName().equals(
-                                "com.bytedance.android.input.keyboard.areacontrol.InputViewRoot")) {
-                            c.setAccessible(true);
-                            f = c;
-                            break;
-                        }
-                    } catch (Throwable ignored) {
+        Class<?> type = inputView.getClass();
+        Object cached = ROOT_FIELD_CACHE.get(type);
+        if (cached == null) {
+            Field f = null;
+            String[] order = inputView instanceof android.view.View
+                    && isAtLeast(((android.view.View) inputView).getContext(), 100512000)
+                    ? new String[]{"h", "d"} : new String[]{"d", "h"};
+            for (String name : order) {
+                try {
+                    Field c = type.getDeclaredField(name);
+                    if (c.getType().getName().equals(
+                            "com.bytedance.android.input.keyboard.areacontrol.InputViewRoot")) {
+                        c.setAccessible(true);
+                        f = c;
+                        break;
                     }
+                } catch (Throwable ignored) {
                 }
-                cachedField(key, f);
             }
+            cached = cachedField(ROOT_FIELD_CACHE, type, f);
         }
-        return readField(inputView, f);
+        return readField(inputView, cached instanceof Field ? (Field) cached : null);
     }
 
     /** Main KeyboardView field on InputViewRoot: o (1.5.11) -> p (1.5.13). */
     public static Object ivrKeyboardView(Object ivr) {
         if (ivr == null) return null;
-        String key = ivr.getClass().getName() + "#ivrKeyboardView";
-        Field f;
-        synchronized (FIELD_CACHE) {
-            if (FIELD_CACHE.containsKey(key)) f = FIELD_CACHE.get(key);
-            else {
-                f = findTypedField(ivr.getClass(), "KeyboardView", "p", "o");
-                cachedField(key, f);
-            }
+        Class<?> type = ivr.getClass();
+        Object cached = KEYBOARD_FIELD_CACHE.get(type);
+        if (cached == null) {
+            Field f = findTypedField(type, "KeyboardView", "p", "o");
+            cached = cachedField(KEYBOARD_FIELD_CACHE, type, f);
         }
-        return readField(ivr, f);
+        return readField(ivr, cached instanceof Field ? (Field) cached : null);
     }
 
     /** Shared ClipboardCommonPhraseContainer field on InputViewRoot: e1 (1.5.11) -> g1 (1.5.13). */
     public static Object ivrCommonPhraseContainer(Object ivr) {
         if (ivr == null) return null;
-        String key = ivr.getClass().getName() + "#ivrCommonPhraseContainer";
-        Field f;
-        synchronized (FIELD_CACHE) {
-            if (FIELD_CACHE.containsKey(key)) f = FIELD_CACHE.get(key);
-            else {
-                f = findTypedField(ivr.getClass(), "ClipboardCommonPhraseContainer", "g1", "e1");
-                cachedField(key, f);
-            }
+        Class<?> type = ivr.getClass();
+        Object cached = PHRASE_FIELD_CACHE.get(type);
+        if (cached == null) {
+            Field f = findTypedField(type, "ClipboardCommonPhraseContainer", "g1", "e1");
+            cached = cachedField(PHRASE_FIELD_CACHE, type, f);
         }
-        return readField(ivr, f);
+        return readField(ivr, cached instanceof Field ? (Field) cached : null);
     }
 
     /** Translate-box visibility boolean on InputViewRoot: s (1.5.11) -> t (1.5.13). */
     public static boolean ivrTranslateVisible(Object ivr) {
         if (ivr == null) return false;
-        String key = ivr.getClass().getName() + "#ivrTranslateVisible";
-        Field f;
-        synchronized (FIELD_CACHE) {
-            if (FIELD_CACHE.containsKey(key)) f = FIELD_CACHE.get(key);
-            else {
-                f = null;
-                String[] order = ivr instanceof android.view.View
-                        && isAtLeast(((android.view.View) ivr).getContext(), 100512000)
-                        ? new String[]{"t", "s"} : new String[]{"s", "t"};
-                for (String name : order) {
-                    try {
-                        Field c = ivr.getClass().getDeclaredField(name);
-                        if (c.getType() == boolean.class) {
-                            c.setAccessible(true);
-                            f = c;
-                            break;
-                        }
-                    } catch (Throwable ignored) {
+        Class<?> type = ivr.getClass();
+        Object cached = TRANSLATE_FIELD_CACHE.get(type);
+        if (cached == null) {
+            Field f = null;
+            String[] order = ivr instanceof android.view.View
+                    && isAtLeast(((android.view.View) ivr).getContext(), 100512000)
+                    ? new String[]{"t", "s"} : new String[]{"s", "t"};
+            for (String name : order) {
+                try {
+                    Field c = type.getDeclaredField(name);
+                    if (c.getType() == boolean.class) {
+                        c.setAccessible(true);
+                        f = c;
+                        break;
                     }
+                } catch (Throwable ignored) {
                 }
-                cachedField(key, f);
             }
+            cached = cachedField(TRANSLATE_FIELD_CACHE, type, f);
         }
-        return Boolean.TRUE.equals(readField(ivr, f));
+        return Boolean.TRUE.equals(readField(ivr, cached instanceof Field ? (Field) cached : null));
     }
 
     private static Field findTypedField(Class<?> type, String suffix, String... preferred) {

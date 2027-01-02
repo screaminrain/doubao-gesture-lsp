@@ -24,10 +24,19 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -41,14 +50,17 @@ import java.util.regex.Pattern;
  */
 public final class UpdateChecker {
     /** Keep in sync with app/build.gradle versionName. */
-    public static final String CURRENT_VERSION = "2.1.59";
+    public static final String CURRENT_VERSION = "2.1.66";
 
     private static final String REPO = "screaminrain/doubao-gesture-lsp";
     public static final String RELEASES_PAGE =
             "https://github.com/" + REPO + "/releases/latest";
     public static final String PROJECT_URL = "https://github.com/screaminrain/doubao-gesture-lsp";
 
-    private static final int TIMEOUT_MS = 2500;
+    private static final int REQUEST_TIMEOUT_MS = 1800;
+    private static final long TOTAL_TIMEOUT_MS = 6000L;
+    private static final Pattern VERSION_NUMBER = Pattern.compile("\\d+\\.\\d+\\.\\d+");
+    private static final Pattern RELEASE_TAG = Pattern.compile("/releases/tag/([^\\s\"'<>?#&/]+)");
     private static final String JSDELIVR_DATA =
             "https://data.jsdelivr.com/v1/packages/gh/" + REPO;
     private static final String JSDELIVR_README =
@@ -161,6 +173,9 @@ public final class UpdateChecker {
         if (button != null) button.setEnabled(false);
         status.setTextColor(Color.rgb(108, 116, 128));
         status.setText("正在检查更新…");
+        final WeakReference<Context> contextRef = new WeakReference<>(context);
+        final WeakReference<TextView> statusRef = new WeakReference<>(status);
+        final WeakReference<Button> buttonRef = new WeakReference<>(button);
         new Thread(() -> {
             String message;
             boolean hasUpdate = false;
@@ -173,8 +188,9 @@ public final class UpdateChecker {
                 newVersion = tag.startsWith("v") || tag.startsWith("V") ? tag.substring(1) : tag;
                 if (newVersion.isEmpty()) throw new IOException("返回缺少 tag_name");
                 body = latest.optString("body", "");
-                url = latest.optString("html_url", RELEASES_PAGE);
-                if (url == null || url.isEmpty()) url = RELEASES_PAGE;
+                // Never hand an arbitrary URL from a network response to the
+                // browser: only this project's GitHub pages are valid targets.
+                url = safeReleaseUrl(latest.optString("html_url", RELEASES_PAGE));
                 int cmp = compareVersions(newVersion, CURRENT_VERSION);
                 if (cmp > 0) {
                     hasUpdate = true;
@@ -194,10 +210,18 @@ public final class UpdateChecker {
             final String finalBody = body;
             final String finalUrl = url;
             new Handler(Looper.getMainLooper()).post(() -> {
-                if (button != null) button.setEnabled(true);
-                status.setText(finalMessage);
-                status.setTextColor(finalHasUpdate ? Color.rgb(200, 60, 20) : Color.rgb(108, 116, 128));
-                if (finalHasUpdate) showUpdateDialog(context, finalVersion, finalBody, finalUrl);
+                Context currentContext = contextRef.get();
+                TextView currentStatus = statusRef.get();
+                Button currentButton = buttonRef.get();
+                if (currentContext == null || currentStatus == null
+                        || !currentStatus.isAttachedToWindow()) return;
+                if (currentButton != null) currentButton.setEnabled(true);
+                currentStatus.setText(finalMessage);
+                currentStatus.setTextColor(finalHasUpdate
+                        ? Color.rgb(200, 60, 20) : Color.rgb(108, 116, 128));
+                if (finalHasUpdate) {
+                    showUpdateDialog(currentContext, finalVersion, finalBody, finalUrl);
+                }
             });
         }, "doubao-update-check").start();
     }
@@ -245,75 +269,86 @@ public final class UpdateChecker {
      * such quota.
      */
     private static JSONObject fetchLatest() throws Exception {
-        Exception lastError = null;
-        long deadline = System.currentTimeMillis() + 5000;
-
-        // 1) jsDelivr data API: mirrors GitHub tags and is reachable on mainland networks.
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TOTAL_TIMEOUT_MS);
+        ExecutorService pool = Executors.newFixedThreadPool(3, r -> {
+            Thread thread = new Thread(r, "doubao-update-source");
+            thread.setDaemon(true);
+            return thread;
+        });
+        CompletionService<JSONObject> completed = new ExecutorCompletionService<>(pool);
+        completed.submit(() -> fetchFromJsdelivr(deadline));
+        completed.submit(() -> fetchFromReadmes(deadline));
+        completed.submit(() -> fetchFromGitHub(deadline));
+        Throwable lastError = null;
         try {
-            JSONObject data = fetchJson(JSDELIVR_DATA);
-            JSONArray versions = data.optJSONArray("versions");
-            String best = "";
-            if (versions != null) {
-                for (int i = 0; i < versions.length(); i++) {
-                    JSONObject item = versions.optJSONObject(i);
-                    if (item == null) continue;
-                    String candidate = item.optString("version", "").trim();
-                    if (compareVersions(candidate, best) > 0) best = candidate;
+            for (int i = 0; i < 3; i++) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) break;
+                Future<JSONObject> result = completed.poll(remaining, TimeUnit.NANOSECONDS);
+                if (result == null) break;
+                try {
+                    JSONObject info = result.get();
+                    if (info != null) return info;
+                } catch (ExecutionException failure) {
+                    lastError = failure.getCause();
                 }
             }
-            if (!best.isEmpty()) return releaseInfo(best);
-        } catch (Throwable error) {
-            lastError = new IOException(error.getClass().getSimpleName() + ": " + error.getMessage());
+        } finally {
+            pool.shutdownNow();
         }
+        throw lastError == null ? new IOException("所有更新源均失败") : asIOException(lastError);
+    }
 
-        // 2) jsDelivr / fastly CDN / raw GitHub README: contains the current version number.
-        String[] textUrls = new String[]{JSDELIVR_README, FASTLY_README, GCORE_README,
-                STATICALLY_README, GITHACK_README, RAW_README};
-        for (String url : textUrls) {
-            if (System.currentTimeMillis() >= deadline) break;
-            try {
-                String tag = extractVersionNumber(fetchText(url, "text/plain"));
-                if (tag != null && !tag.isEmpty()) return releaseInfo(tag);
-            } catch (Throwable error) {
-                lastError = new IOException(error.getClass().getSimpleName() + ": " + error.getMessage());
+    private static JSONObject fetchFromJsdelivr(long deadline) throws Exception {
+        JSONObject data = new JSONObject(fetchText(JSDELIVR_DATA, "application/json", deadline));
+        JSONArray versions = data.optJSONArray("versions");
+        String best = "";
+        if (versions != null) {
+            for (int i = 0; i < versions.length(); i++) {
+                JSONObject item = versions.optJSONObject(i);
+                if (item == null) continue;
+                String candidate = item.optString("version", "").trim();
+                if (compareVersions(candidate, best) > 0) best = candidate;
             }
         }
+        if (best.isEmpty()) throw new IOException("jsDelivr 未返回版本");
+        return releaseInfo(best);
+    }
 
-        // 3) api.github.com JSON (unauthenticated 60/hour: last resort only).
+    private static JSONObject fetchFromReadmes(long deadline) throws Exception {
+        Throwable lastError = null;
+        String[] urls = new String[]{JSDELIVR_README, FASTLY_README, GCORE_README,
+                STATICALLY_README, GITHACK_README, RAW_README};
+        for (String url : urls) {
+            if (deadline - System.nanoTime() <= 0) break;
+            try {
+                String tag = extractVersionNumber(fetchText(url, "text/plain", deadline));
+                if (tag != null && !tag.isEmpty()) return releaseInfo(tag);
+            } catch (Throwable error) {
+                lastError = error;
+            }
+        }
+        throw lastError == null ? new IOException("README 更新源均失败") : asIOException(lastError);
+    }
+
+    private static JSONObject fetchFromGitHub(long deadline) throws Exception {
+        Throwable lastError = null;
         try {
-            JSONObject api = fetchJson(GITHUB_API);
+            JSONObject api = new JSONObject(fetchText(GITHUB_API, "application/json", deadline));
             String tag = api.optString("tag_name", "").trim();
             if (!tag.isEmpty()) return releaseInfo(tag);
         } catch (Throwable error) {
-            lastError = new IOException(error.getClass().getSimpleName() + ": " + error.getMessage());
+            lastError = error;
         }
-
-        // 4) github.com /releases/latest redirect page (may be blocked; keep as last fallback).
-        HttpURLConnection connection = null;
         try {
-            connection = (HttpURLConnection) new URL(RELEASES_PAGE).openConnection();
-            connection.setRequestMethod("GET");
-            connection.setConnectTimeout(TIMEOUT_MS);
-            connection.setReadTimeout(TIMEOUT_MS);
-            connection.setInstanceFollowRedirects(true);
-            connection.setRequestProperty("Accept", "text/html,application/xhtml+xml");
-            connection.setRequestProperty("User-Agent", "DoubaoGestureLSP/" + CURRENT_VERSION);
-            int code = connection.getResponseCode();
-            String finalUrl = connection.getURL().toString();
-            InputStream stream = code >= 200 && code < 300
-                    ? connection.getInputStream() : connection.getErrorStream();
-            String text = readAll(stream);
-            if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
-            String tag = extractTag(finalUrl);
-            if (tag == null || tag.isEmpty()) tag = extractTagFromHtml(text);
+            Response response = fetch(RELEASES_PAGE, "text/html,application/xhtml+xml", deadline);
+            String tag = extractTag(response.url);
+            if (tag == null || tag.isEmpty()) tag = extractTagFromHtml(response.text);
             if (tag != null && !tag.isEmpty()) return releaseInfo(tag);
         } catch (Throwable error) {
-            lastError = new IOException(error.getClass().getSimpleName() + ": " + error.getMessage());
-        } finally {
-            if (connection != null) connection.disconnect();
+            lastError = error;
         }
-
-        throw lastError == null ? new IOException("所有更新源均失败") : lastError;
+        throw lastError == null ? new IOException("GitHub 更新源均失败") : asIOException(lastError);
     }
 
     private static JSONObject releaseInfo(String rawTag) throws Exception {
@@ -326,9 +361,23 @@ public final class UpdateChecker {
         return info;
     }
 
+    private static IOException asIOException(Throwable error) {
+        if (error instanceof IOException) return (IOException) error;
+        String detail = error.getMessage();
+        return new IOException(error.getClass().getSimpleName()
+                + (detail == null || detail.isEmpty() ? "" : ": " + detail), error);
+    }
+
+    private static String safeReleaseUrl(String url) {
+        if (url != null && url.startsWith("https://github.com/" + REPO + "/")) {
+            return url;
+        }
+        return RELEASES_PAGE;
+    }
+
     private static String extractVersionNumber(String text) {
         if (text == null) return null;
-        Matcher m = Pattern.compile("\\d+\\.\\d+\\.\\d+").matcher(text);
+        Matcher m = VERSION_NUMBER.matcher(text);
         String best = null;
         while (m.find()) {
             String candidate = m.group();
@@ -337,28 +386,46 @@ public final class UpdateChecker {
         return best;
     }
 
-    private static JSONObject fetchJson(String url) throws Exception {
-        return new JSONObject(fetchText(url, "application/json"));
+    private static String fetchText(String url, String accept, long deadline) throws Exception {
+        return fetch(url, accept, deadline).text;
     }
 
-    private static String fetchText(String url, String accept) throws Exception {
+    private static Response fetch(String url, String accept, long deadline) throws Exception {
         HttpURLConnection connection = null;
         try {
+            int timeout = remainingTimeoutMillis(deadline);
             connection = (HttpURLConnection) new URL(url).openConnection();
             connection.setRequestMethod("GET");
-            connection.setConnectTimeout(TIMEOUT_MS);
-            connection.setReadTimeout(TIMEOUT_MS);
+            connection.setConnectTimeout(Math.min(REQUEST_TIMEOUT_MS, timeout));
+            connection.setReadTimeout(Math.min(REQUEST_TIMEOUT_MS, timeout));
             connection.setInstanceFollowRedirects(true);
             connection.setRequestProperty("Accept", accept);
             connection.setRequestProperty("User-Agent", "DoubaoGestureLSP/" + CURRENT_VERSION);
             int code = connection.getResponseCode();
             InputStream stream = code >= 200 && code < 300
                     ? connection.getInputStream() : connection.getErrorStream();
-            String text = readAll(stream);
+            String text = readAll(stream, deadline);
             if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
-            return text;
+            return new Response(text, connection.getURL().toString());
         } finally {
             if (connection != null) connection.disconnect();
+        }
+    }
+
+    private static int remainingTimeoutMillis(long deadline) throws IOException {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) throw new SocketTimeoutException("更新检查超时");
+        long millis = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remaining));
+        return (int) Math.min(Integer.MAX_VALUE, millis);
+    }
+
+    private static final class Response {
+        final String text;
+        final String url;
+
+        Response(String text, String url) {
+            this.text = text;
+            this.url = url;
         }
     }
 
@@ -382,14 +449,14 @@ public final class UpdateChecker {
     private static String extractTagFromHtml(String html) {
         if (html == null) return null;
         try {
-            Matcher m = Pattern.compile("/releases/tag/([^\\s\"'<>?#&/]+)").matcher(html);
+            Matcher m = RELEASE_TAG.matcher(html);
             if (m.find()) return URLDecoder.decode(m.group(1), "UTF-8");
         } catch (Throwable ignored) {
         }
         return null;
     }
 
-    private static String readAll(InputStream stream) throws IOException {
+    static String readAll(InputStream stream, long deadlineNanos) throws IOException {
         if (stream == null) return "";
         StringBuilder builder = new StringBuilder();
         try (BufferedReader reader = new BufferedReader(
@@ -397,6 +464,9 @@ public final class UpdateChecker {
             char[] buffer = new char[4096];
             int count;
             while ((count = reader.read(buffer)) > 0) {
+                if (deadlineNanos - System.nanoTime() <= 0) {
+                    throw new SocketTimeoutException("更新检查超时");
+                }
                 builder.append(buffer, 0, count);
                 if (builder.length() > 512 * 1024) break;
             }
@@ -408,8 +478,8 @@ public final class UpdateChecker {
     public static int compareVersions(String a, String b) {
         if (a == null) a = "";
         if (b == null) b = "";
-        String[] pa = a.trim().replaceAll("^[vV]", "").split("[.]");
-        String[] pb = b.trim().replaceAll("^[vV]", "").split("[.]");
+        String[] pa = stripVersionPrefix(a.trim()).split("[.]");
+        String[] pb = stripVersionPrefix(b.trim()).split("[.]");
         int n = Math.max(pa.length, pb.length);
         for (int i = 0; i < n; i++) {
             int va = parsePart(pa, i);
@@ -417,6 +487,11 @@ public final class UpdateChecker {
             if (va != vb) return Integer.compare(va, vb);
         }
         return 0;
+    }
+
+    private static String stripVersionPrefix(String value) {
+        return !value.isEmpty() && (value.charAt(0) == 'v' || value.charAt(0) == 'V')
+                ? value.substring(1) : value;
     }
 
     private static int parsePart(String[] parts, int i) {

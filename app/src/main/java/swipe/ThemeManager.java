@@ -30,7 +30,9 @@ public final class ThemeManager {
     private ThemeManager() {}
 
     // RuntimeBootstrap publishes the main key rectangles here via reflection.
-    public static final Map<String, Rect> sKeyRects = new HashMap<>();
+    // Concurrent: recordMain publishes from the draw/touch thread while
+    // keyAt() may iterate during a label draw.
+    public static final Map<String, Rect> sKeyRects = new java.util.concurrent.ConcurrentHashMap<>();
 
     public static boolean isDarkMode() {
         return IAppGlobals.a.y();
@@ -211,8 +213,8 @@ public final class ThemeManager {
                 Rect key = sKeyRects.get(mapKey);
                 if (key != null && key.contains(source.centerX(), source.centerY())) return key;
             }
-            Map.Entry<String, Rect> owner = keyAt(board, source);
-            return owner == null ? null : owner.getValue();
+            String ownerKey = keyAt(board, source);
+            return ownerKey == null ? null : sKeyRects.get(ownerKey);
         }
 
         Rect bounds(Rect source) {
@@ -250,12 +252,53 @@ public final class ThemeManager {
                 false, 0.0f, 0.0f, style.bounds(rect), true);
     }
 
-    private static Map.Entry<String, Rect> keyAt(int board, Rect source) {
+    // Per-board key lists, rebuilt when the rectangle map's size changes.
+    // Unknown captions are looked up on every redraw; scanning only this
+    // board's keys avoids walking every board and prefix-checking each key.
+    private static volatile int keyRectKeyCount = -1;
+    private static volatile Map<Integer, List<String>> keyRectKeysByBoard;
+
+    private static List<String> keysForBoard(int board) {
+        Map<Integer, List<String>> cache = keyRectKeysByBoard;
+        if (cache == null || keyRectKeyCount != sKeyRects.size()) {
+            Map<Integer, List<String>> next = new HashMap<>();
+            for (String key : sKeyRects.keySet()) {
+                int sep = key.indexOf('_');
+                if (sep <= 0) continue;
+                try {
+                    int b = Integer.parseInt(key.substring(0, sep));
+                    List<String> list = next.get(b);
+                    if (list == null) {
+                        list = new java.util.ArrayList<>();
+                        next.put(b, list);
+                    }
+                    list.add(key);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            keyRectKeysByBoard = next;
+            keyRectKeyCount = sKeyRects.size();
+            cache = next;
+        }
+        List<String> keys = cache.get(board);
+        return keys == null ? java.util.Collections.<String>emptyList() : keys;
+    }
+
+    /** Returns the key ("&lt;board&gt;_&lt;caption&gt;") owning the point, or null. */
+    private static String keyAt(int board, Rect source) {
+        int cx = source.centerX();
+        int cy = source.centerY();
+        for (String key : keysForBoard(board)) {
+            Rect rect = sKeyRects.get(key);
+            if (rect != null && rect.contains(cx, cy)) return key;
+        }
+        // The key list is only rebuilt on a size change.  A same-size key
+        // replacement is rare; fall back to the full scan so it still works.
         String prefix = board + "_";
         for (Map.Entry<String, Rect> entry : sKeyRects.entrySet()) {
             if (entry.getKey().startsWith(prefix)
-                    && entry.getValue().contains(source.centerX(), source.centerY())) {
-                return entry;
+                    && entry.getValue().contains(cx, cy)) {
+                return entry.getKey();
             }
         }
         return null;
@@ -283,9 +326,8 @@ public final class ThemeManager {
         if (caption == null || KeyMap.isNumberBoard(board)) return null;
         if (board == 1 ? caption.isEmpty() : board != 11 && caption.length() != 1) return null;
         if (code == 0) {
-            Map.Entry<String, Rect> owner = keyAt(board, rect);
-            if (owner == null) return null;
-            String name = owner.getKey();
+            String name = keyAt(board, rect);
+            if (name == null) return null;
             code = getKeycodeForKeyText(name.substring(name.indexOf('_') + 1));
         }
         return code == 0 ? null : cache.text(code);

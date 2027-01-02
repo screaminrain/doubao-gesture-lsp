@@ -5,6 +5,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.net.Uri;
 import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.ViewGroup;
@@ -34,9 +35,27 @@ public class FunctionManager {
     public static final String[] DISPLAY_NAMES = {"无", "复制", "全复制", "剪切", "全剪切", "粘贴", "全粘贴", "滑移", "滑选", "选前", "选后", "全选", "段前", "段后", "撤销", "重做", "剪贴板", "常用语", "输入法", "设置", "打开应用", "文字编辑"};
     public static final int ACTION_COUNT = ACTION_MAP.length;
     private static volatile PasteUndo pasteUndo;
+    private static volatile PendingCopyAll pendingCopyAll;
+    /** Shared main-thread queue; created lazily so pure-JVM tests can load this class. */
+    private static volatile Handler mainHandler;
+
+    private static Handler mainHandler() {
+        Handler handler = mainHandler;
+        if (handler == null) {
+            synchronized (FunctionManager.class) {
+                handler = mainHandler;
+                if (handler == null) {
+                    handler = new Handler(Looper.getMainLooper());
+                    mainHandler = handler;
+                }
+            }
+        }
+        return handler;
+    }
 
     public static void clearPasteUndo() {
         pasteUndo = null;
+        cancelPendingCopyAll();
     }
 
     private static final class PasteUndo {
@@ -83,7 +102,7 @@ public class FunctionManager {
     }
 
     public static void Clipboard() {
-        new Handler().postDelayed(new Runnable() { // from class: swipe.FunctionManager.1
+        mainHandler().postDelayed(new Runnable() { // from class: swipe.FunctionManager.1
             @Override // java.lang.Runnable
             public void run() {
                 KeyboardJni.DoFunctionKey(40);
@@ -92,7 +111,7 @@ public class FunctionManager {
     }
 
     public static void CommonPhrase() {
-        new Handler().postDelayed(new Runnable() { // from class: swipe.FunctionManager.2
+        mainHandler().postDelayed(new Runnable() { // from class: swipe.FunctionManager.2
             @Override // java.lang.Runnable
             public void run() {
                 KeyboardJni.DoFunctionKey(29);
@@ -101,6 +120,7 @@ public class FunctionManager {
     }
 
     public static void Copy() {
+        cancelPendingCopyAll();
         ImeService service = KeyboardJni.getService();
         if (service == null) {
             return;
@@ -150,24 +170,13 @@ public class FunctionManager {
         if (currentInputConnection == null) {
             return;
         }
-        if (preferAppClipboard(service)) {
-            currentInputConnection.beginBatchEdit();
-            ExtractedText extractedText = currentInputConnection.getExtractedText(new ExtractedTextRequest(), 0);
-            int[] range = normalizedSelectionRange(extractedText);
-            currentInputConnection.performContextMenuAction(android.R.id.selectAll);
-            currentInputConnection.performContextMenuAction(android.R.id.copy);
-            if (range != null) {
-                KeyboardJni.getKeyboardJni().setAssociationEnabled(false);
-                currentInputConnection.setSelection(range[0], range[1]);
-                KeyboardJni.getKeyboardJni().setAssociationEnabled(true);
-            }
-            currentInputConnection.endBatchEdit();
-        } else {
-            copyAllViaRead(service, currentInputConnection);
-        }
+        clipboardManager = (ClipboardManager) service.getApplicationContext()
+                .getSystemService(Context.CLIPBOARD_SERVICE);
+        performAllTextClipboardAction(currentInputConnection, clipboardManager, false);
     }
 
     public static void Cut() {
+        cancelPendingCopyAll();
         cut(false);
     }
 
@@ -188,15 +197,258 @@ public class FunctionManager {
         }
         InputConnection ic = service.getCurrentInputConnection();
         if (ic == null) return;
+        if (all) {
+            performAllTextClipboardAction(ic, clipboard, true);
+            return;
+        }
         boolean batched = ic.beginBatchEdit();
         try {
-            // Use the editor's full selection (including WeChat). ExtractedText can be a window.
-            if (all && !ic.performContextMenuAction(android.R.id.selectAll)) return;
-            String text = all ? readFullSelection(ic) : readSelectedText(ic);
+            String text = readSelectedText(ic);
             if (copyForCut(clipboard, text)) deleteSelection(ic, text);
         } finally {
             if (batched) ic.endBatchEdit();
         }
+    }
+
+    /**
+     * Let the editor copy/cut its own full selection, even if its text-reading
+     * APIs are unavailable. Native menu commands run in order outside a batch:
+     * some editors defer selection updates until endBatchEdit. No delayed cut
+     * is queued against a field the user might leave in the meantime.
+     */
+    public static boolean performAllTextClipboardAction(InputConnection ic,
+            ClipboardManager clipboard, boolean cut) {
+        if (ic == null || clipboard == null) return false;
+        cancelPendingCopyAll();
+        if (!cut) return startCopyAll(ic, clipboard);
+        int[] original = absoluteSelection(ic);
+        boolean completed = false;
+        try {
+            if (!requestSelectAll(ic)) return false;
+            // Only needed if native cut is explicitly rejected. Never retry a
+            // destructive action unless the same full selection is still there.
+            String beforeCut = readFullSelection(ic);
+            try {
+                if (ic.performContextMenuAction(android.R.id.cut)) {
+                    completed = true;
+                    return true;
+                }
+            } catch (RuntimeException unavailable) {
+                // A throwing cut may already have changed the document.
+                return false;
+            }
+            if (original == null) return false;
+            if (beforeCut == null || !beforeCut.equals(readFullSelection(ic))) {
+                return false;
+            }
+            // Reuse the checked full-document reader from the original range.
+            // In particular, never treat an extracted window as the whole text.
+            if (!restoreSelection(ic, original)) return false;
+            String text = readAllText(ic);
+            if (text == null || text.isEmpty() || !text.equals(beforeCut)) return false;
+            if (!requestSelectAll(ic)
+                    || !text.equals(readFullSelection(ic))) return false;
+            completed = copyForCut(clipboard, text) && deleteSelection(ic, text);
+            return completed;
+        } catch (RuntimeException unavailable) {
+            return false;
+        } finally {
+            // A successful cut owns the final cursor position. Restore the
+            // original absolute range and its direction when cutting fails.
+            if (!completed && original != null) restoreSelection(ic, original);
+        }
+    }
+
+    private static boolean startCopyAll(InputConnection ic, ClipboardManager clipboard) {
+        int[] original = absoluteSelection(ic);
+        PendingCopyAll copy = null;
+        try {
+            if (!requestSelectAll(ic)) return false;
+            copy = new PendingCopyAll(ic, clipboard, original);
+            pendingCopyAll = copy;
+            copy.observeClipboard();
+            boolean accepted = false;
+            try {
+                accepted = ic.performContextMenuAction(android.R.id.copy);
+            } catch (RuntimeException ignored) {
+            }
+            if (copy.clipboardChanged()) {
+                copy.finish(true);
+                return true;
+            }
+            if (!accepted) {
+                boolean shortcutAccepted = copy.sendCopyShortcut();
+                if (copy.clipboardChanged()) {
+                    copy.finish(true);
+                    return true;
+                }
+                if (!shortcutAccepted) return copy.readAndFinish();
+                mainHandler().postDelayed(copy, 160L);
+                return true;
+            }
+            // RemoteInputConnection acknowledges delivery before the app has
+            // necessarily copied. Keep selectAll until its clipboard write.
+            mainHandler().postDelayed(copy, 80L);
+            return true;
+        } catch (RuntimeException unavailable) {
+            if (copy != null) copy.finish(true);
+            return false;
+        } finally {
+            if (copy == null && original != null) restoreSelection(ic, original);
+        }
+    }
+
+    public static void cancelPendingCopyAll() {
+        PendingCopyAll copy = pendingCopyAll;
+        if (copy != null) copy.finish(true);
+    }
+
+    private static final class PendingCopyAll implements Runnable,
+            ClipboardManager.OnPrimaryClipChangedListener {
+        final InputConnection ic;
+        final ClipboardManager clipboard;
+        final int[] original;
+        final int[] selectedRange;
+        final String selectedText;
+        final ClipData previousClip;
+        volatile boolean observedChange;
+        boolean listening;
+        boolean sentShortcut;
+        boolean probingEnd;
+
+        PendingCopyAll(InputConnection ic, ClipboardManager clipboard, int[] original) {
+            this.ic = ic;
+            this.clipboard = clipboard;
+            this.original = original;
+            selectedRange = absoluteSelection(ic);
+            selectedText = readSelectedText(ic);
+            previousClip = currentClip();
+        }
+
+        void observeClipboard() {
+            try {
+                clipboard.addPrimaryClipChangedListener(this);
+                listening = true;
+            } catch (RuntimeException ignored) {
+            }
+        }
+
+        private ClipData currentClip() {
+            try {
+                return clipboard.getPrimaryClip();
+            } catch (RuntimeException unavailable) {
+                return null;
+            }
+        }
+
+        boolean clipboardChanged() {
+            if (observedChange) return true;
+            ClipData clip = currentClip();
+            if (clip == null) return false;
+            if (previousClip == null || clip.getItemCount() != previousClip.getItemCount()
+                    || clip.getDescription().getTimestamp() != previousClip.getDescription().getTimestamp()
+                    || !android.text.TextUtils.equals(clip.getDescription().getLabel(),
+                            previousClip.getDescription().getLabel())) return true;
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                if (!android.text.TextUtils.equals(clip.getItemAt(i).getText(),
+                        previousClip.getItemAt(i).getText())
+                        || !java.util.Objects.equals(clip.getItemAt(i).getUri(),
+                                previousClip.getItemAt(i).getUri())) return true;
+            }
+            return false;
+        }
+
+        @Override public void onPrimaryClipChanged() {
+            if (pendingCopyAll != this) return;
+            observedChange = true;
+            mainHandler().post(this);
+        }
+
+        boolean selectionUnchanged() {
+            int[] now = absoluteSelection(ic);
+            if (selectedRange != null && now != null
+                    && (selectedRange[0] != now[0] || selectedRange[1] != now[1])) return false;
+            return selectedText == null || selectedText.equals(readSelectedText(ic));
+        }
+
+        @Override public void run() {
+            if (pendingCopyAll != this) return;
+            if (!selectionUnchanged()) {
+                finish(false);
+                return;
+            }
+            if (clipboardChanged()) {
+                finish(true);
+                return;
+            }
+            if (!sentShortcut) {
+                sendCopyShortcut();
+                mainHandler().postDelayed(this, 160L);
+                return;
+            }
+            readAndFinish();
+        }
+
+        boolean sendCopyShortcut() {
+            sentShortcut = true;
+            // Some editors implement Ctrl+C but ignore the context-menu action.
+            try {
+                long time = SystemClock.uptimeMillis();
+                int meta = KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON;
+                boolean down = ic.sendKeyEvent(new KeyEvent(time, time, KeyEvent.ACTION_DOWN,
+                        KeyEvent.KEYCODE_C, 0, meta));
+                boolean up = ic.sendKeyEvent(new KeyEvent(time, time, KeyEvent.ACTION_UP,
+                        KeyEvent.KEYCODE_C, 0, meta));
+                return down || up;
+            } catch (RuntimeException unavailable) {
+                return false;
+            }
+        }
+
+        boolean readAndFinish() {
+            boolean copied = false;
+            try {
+                if (original != null && selectionUnchanged()) {
+                    probingEnd = true;
+                    String text = readConfirmedFullSelection(ic);
+                    if (text != null && !text.isEmpty()) {
+                        clipboard.setPrimaryClip(ClipData.newPlainText("translate", text));
+                        copied = true;
+                    }
+                }
+                return copied;
+            } catch (RuntimeException unavailable) {
+                return false;
+            } finally {
+                finish(true);
+            }
+        }
+
+        void finish(boolean restore) {
+            if (pendingCopyAll != this) return;
+            pendingCopyAll = null;
+            mainHandler().removeCallbacks(this);
+            if (listening) {
+                try { clipboard.removePrimaryClipChangedListener(this); }
+                catch (RuntimeException ignored) { }
+            }
+            if (restore && original != null && (probingEnd || selectionUnchanged())) {
+                restoreSelection(ic, original);
+            }
+        }
+    }
+
+    private static boolean requestSelectAll(InputConnection ic) {
+        if (ic.performContextMenuAction(android.R.id.selectAll)) return true;
+        // Some wrappers return false after applying the command. Only proceed
+        // if readable document edges confirm an actual nonempty full selection.
+        CharSequence before = ic.getTextBeforeCursor(1, 0);
+        CharSequence after = ic.getTextAfterCursor(1, 0);
+        if (before == null || before.length() != 0 || after == null || after.length() != 0) {
+            return false;
+        }
+        String selected = readFullSelection(ic);
+        return selected != null && !selected.isEmpty();
     }
 
     private static boolean copyForCut(ClipboardManager clipboard, String text) {
@@ -574,12 +826,6 @@ public class FunctionManager {
         currentInputConnection.sendKeyEvent(new KeyEvent(jUptimeMillis, jUptimeMillis, 1, 54, 0, 4096));
     }
 
-    private static void copyAllViaRead(ImeService imeService, InputConnection inputConnection) {
-        ClipboardManager clipboardManager = (ClipboardManager) imeService.getApplicationContext()
-                .getSystemService(Context.CLIPBOARD_SERVICE);
-        copyAllToClipboard(inputConnection, clipboardManager);
-    }
-
     private static void executeAction(int i) throws NumberFormatException {
         switch (i) {
             case 1:
@@ -781,9 +1027,7 @@ public class FunctionManager {
             strSubstring = str.substring(3);
         }
         if (strSubstring != null) {
-            try {
-                Runtime.getRuntime().exec(new String[]{z ? "su" : "sh", "-c", strSubstring});
-            } catch (Throwable th5) {
+            if (!runShell(new String[]{z ? "su" : "sh", "-c", strSubstring})) {
                 if (z && Shizuku.pingBinder() && Shizuku.checkSelfPermission() == 0) {
                     try {
                         IShizukuService.Stub.asInterface(Shizuku.getBinder()).newProcess(new String[]{"sh", "-c", strSubstring}, (String[]) null, (String) null);
@@ -793,6 +1037,37 @@ public class FunctionManager {
                     Shizuku.requestPermission(10001);
                 }
             }
+        }
+    }
+
+    /**
+     * Starts a detached shell command and drains its merged stdout/stderr.
+     * Runtime.exec() used to discard the Process with its pipes unread, so a
+     * chatty command could block on a full pipe and keep the child/fds alive
+     * until GC.  Returns false only when the process could not be started, so
+     * the existing Shizuku fallback still triggers on the same failures.
+     */
+    private static boolean runShell(String[] command) {
+        try {
+            Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            Thread drain = new Thread(() -> {
+                try (java.io.InputStream in = process.getInputStream()) {
+                    byte[] buffer = new byte[1024];
+                    while (in.read(buffer) >= 0) {
+                        // Output of user-configured commands is intentionally discarded.
+                    }
+                } catch (Throwable ignored) {
+                }
+                try {
+                    process.waitFor();
+                } catch (Throwable ignored) {
+                }
+            }, "doubao-shell-drain");
+            drain.setDaemon(true);
+            drain.start();
+            return true;
+        } catch (Throwable error) {
+            return false;
         }
     }
 
@@ -851,19 +1126,6 @@ public class FunctionManager {
 
     private static void nativeSetTranslateBoxCursorSurroundText(String str, String str2) {
         NativeManager.setTranslateBoxCursorSurroundText(str, str2);
-    }
-
-    private static String pkgName(ImeService imeService) {
-        try {
-            EditorInfo currentInputEditorInfo = imeService.getCurrentInputEditorInfo();
-            return currentInputEditorInfo == null ? "?" : currentInputEditorInfo.packageName;
-        } catch (Throwable th) {
-            return "?" + th;
-        }
-    }
-
-    private static boolean preferAppClipboard(ImeService imeService) {
-        return "com.tencent.mm".equals(pkgName(imeService));
     }
 
     // Unlike normalizedSelectionRange, this must never clamp an unreadable selection.

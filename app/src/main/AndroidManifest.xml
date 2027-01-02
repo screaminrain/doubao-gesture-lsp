@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools"
-    package="work.doubao.gesture">
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- The gesture picker enumerates arbitrary installed applications and activities.
          Keep this permission for the sideloaded module; the host IME has limited visibility. -->
@@ -17,7 +16,6 @@
 
     <application
         android:allowBackup="false"
-        android:extractNativeLibs="true"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
@@ -51,24 +49,9 @@
             android:exported="true"
             android:process=":applist" />
 
-        <!-- Dumps the full app list to a file the root shell can read. -->
-        <receiver
-            android:name=".runtime.AppListReceiver"
+        <service
+            android:name=".runtime.HostBridgeService"
             android:exported="true"
-            android:process=":applist">
-            <intent-filter>
-                <action android:name="work.doubao.gesture.action.DUMP_APPS" />
-            </intent-filter>
-        </receiver>
-
-        <!-- Starts apps from the module process (full package visibility). -->
-        <receiver
-            android:name=".runtime.LaunchReceiver"
-            android:exported="true"
-            android:process=":applist">
-            <intent-filter>
-                <action android:name="work.doubao.gesture.action.LAUNCH" />
-            </intent-filter>
-        </receiver>
+            android:process=":applist" />
     </application>
 </manifest>

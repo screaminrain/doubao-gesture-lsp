@@ -115,6 +115,22 @@ public class SettingsAugmentTest {
         }
     }
 
+    @Test public void filePickerResultSurvivesActivityRecreation() {
+        SettingsActivity first = Robolectric.buildActivity(SettingsActivity.class).setup().get();
+        LinearLayout parent = new LinearLayout(first);
+        SettingsAugment.addBackupSection(parent, first);
+        Button export = findButton(parent, "备份配置");
+        assertNotNull(export);
+        export.performClick();
+
+        SettingsActivity recreated =
+                Robolectric.buildActivity(SettingsActivity.class).setup().get();
+        assertTrue(SettingsAugment.onActivityResult(
+                recreated, 0x4745, android.app.Activity.RESULT_CANCELED, null));
+        assertFalse(SettingsAugment.onActivityResult(
+                recreated, 0x4745, android.app.Activity.RESULT_CANCELED, null));
+    }
+
     private static boolean containsButton(ViewGroup group, String label) {
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
@@ -122,5 +138,19 @@ public class SettingsAugmentTest {
             if (child instanceof ViewGroup && containsButton((ViewGroup) child, label)) return true;
         }
         return false;
+    }
+
+    private static Button findButton(ViewGroup group, String label) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof Button && label.contentEquals(((Button) child).getText())) {
+                return (Button) child;
+            }
+            if (child instanceof ViewGroup) {
+                Button found = findButton((ViewGroup) child, label);
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 }
