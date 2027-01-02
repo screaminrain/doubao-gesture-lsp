@@ -41,20 +41,14 @@ public class SettingsAugmentTest {
     }
 
     @Test
-    public void backupSectionRendersTwoButtons() {
+    public void backupControlsRenderInsideAnExpandedSection() {
         SettingsActivity activity = Robolectric.buildActivity(SettingsActivity.class).setup().get();
-        LinearLayout parent = new LinearLayout(activity);
-        SettingsAugment.addBackupSection(parent, activity);
-        assertTrue("content must be moved below the status-bar inset", parent.getPaddingTop() > 0);
-        ViewGroup card = null;
-        for (int i = 0; i < parent.getChildCount(); i++) {
-            View child = parent.getChildAt(i);
-            if (child instanceof ViewGroup && containsButton((ViewGroup) child, "备份配置")) {
-                card = (ViewGroup) child;
-                break;
-            }
-        }
-        assertNotNull("backup card must still be present below the spacer", card);
+        LinearLayout card = new LinearLayout(activity);
+        card.setPadding(20, 20, 20, 20);
+        activity.setContentView(card);
+        SettingsAugment.addBackupControls(card, activity);
+        assertEquals(20, card.getPaddingLeft());
+        assertTrue(containsButton(card, "备份配置"));
         assertTrue(containsButton(card, "恢复配置"));
     }
 
@@ -118,7 +112,7 @@ public class SettingsAugmentTest {
     @Test public void filePickerResultSurvivesActivityRecreation() {
         SettingsActivity first = Robolectric.buildActivity(SettingsActivity.class).setup().get();
         LinearLayout parent = new LinearLayout(first);
-        SettingsAugment.addBackupSection(parent, first);
+        SettingsAugment.addBackupControls(parent, first);
         Button export = findButton(parent, "备份配置");
         assertNotNull(export);
         export.performClick();

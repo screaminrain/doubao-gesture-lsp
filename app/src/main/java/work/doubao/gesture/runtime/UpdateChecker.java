@@ -1,17 +1,13 @@
 package work.doubao.gesture.runtime;
 
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.ViewGroup;
+import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -28,7 +24,6 @@ import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
 import java.net.URL;
-import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletionService;
 import java.util.concurrent.ExecutionException;
@@ -37,212 +32,121 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/**
- * "检测更新" block appended at the bottom of the settings screen.
- *
- * <p>No server is needed: the public GitHub Releases API of the project is the
- * update source.  The user only needs an internet connection that can reach
- * api.github.com.  If the JSON has a newer {@code tag_name} than this build,
- * a dialog offers to open the release page in a browser.
- */
+/** Shared footer. Only accept a project release or an explicit stable repository tag. */
 public final class UpdateChecker {
     /** Keep in sync with app/build.gradle versionName. */
-    public static final String CURRENT_VERSION = "2.1.66";
+    public static final String CURRENT_VERSION = "2.1.71";
 
     private static final String REPO = "screaminrain/doubao-gesture-lsp";
-    public static final String RELEASES_PAGE =
-            "https://github.com/" + REPO + "/releases/latest";
-    public static final String PROJECT_URL = "https://github.com/screaminrain/doubao-gesture-lsp";
+    public static final String PROJECT_URL = "https://github.com/" + REPO;
+    public static final String RELEASES_PAGE = PROJECT_URL + "/releases/latest";
 
     private static final int REQUEST_TIMEOUT_MS = 1800;
     private static final long TOTAL_TIMEOUT_MS = 6000L;
-    private static final Pattern VERSION_NUMBER = Pattern.compile("\\d+\\.\\d+\\.\\d+");
-    private static final Pattern RELEASE_TAG = Pattern.compile("/releases/tag/([^\\s\"'<>?#&/]+)");
+    private static final Pattern STABLE_TAG = Pattern.compile("[vV]?[0-9]{1,9}[.][0-9]{1,9}[.][0-9]{1,9}");
     private static final String JSDELIVR_DATA =
             "https://data.jsdelivr.com/v1/packages/gh/" + REPO;
-    private static final String JSDELIVR_README =
-            "https://cdn.jsdelivr.net/gh/" + REPO + "@main/README.md";
-    private static final String FASTLY_README =
-            "https://fastly.jsdelivr.net/gh/" + REPO + "@main/README.md";
-    private static final String GCORE_README =
-            "https://gcore.jsdelivr.net/gh/" + REPO + "@main/README.md";
-    private static final String STATICALLY_README =
-            "https://cdn.statically.io/gh/" + REPO + "/main/README.md";
-    private static final String GITHACK_README =
-            "https://raw.githack.com/" + REPO + "/main/README.md";
-    private static final String RAW_README =
-            "https://raw.githubusercontent.com/" + REPO + "/main/README.md";
     private static final String GITHUB_API =
             "https://api.github.com/repos/" + REPO + "/releases/latest";
 
     private UpdateChecker() {
     }
 
-    private static int dp(Context context, int value) {
-        return Math.round(value * context.getResources().getDisplayMetrics().density);
-    }
-
-    /** Appends the "检测更新" card to the bottom of the module settings page. */
+    /** Compact footer shared by the launcher and the in-IME screen. */
     public static void addSection(LinearLayout parent, Context context) {
         if (context == null || parent == null) return;
-        try {
-            LinearLayout card = new LinearLayout(context);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setPadding(dp(context, 16), dp(context, 14), dp(context, 16), dp(context, 14));
-            GradientDrawable background = new GradientDrawable();
-            background.setColor(Color.WHITE);
-            background.setCornerRadius(dp(context, 12));
-            card.setBackground(background);
-            card.setElevation(dp(context, 1));
-            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            cardLp.setMargins(dp(context, 16), dp(context, 8), dp(context, 16), dp(context, 6));
-            parent.addView(card, cardLp);
-
-            TextView title = new TextView(context);
-            title.setText("检测更新");
-            title.setTextColor(Color.rgb(32, 36, 43));
-            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-            title.setTypeface(Typeface.DEFAULT_BOLD);
-            card.addView(title);
-
-            TextView hint = new TextView(context);
-            hint.setText("通过 GitHub Releases 查询最新版本。");
-            hint.setTextColor(Color.rgb(108, 116, 128));
-            hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            hint.setLineSpacing(dp(context, 2), 1f);
-            LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            hintLp.topMargin = dp(context, 6);
-            card.addView(hint, hintLp);
-
-            final TextView status = new TextView(context);
-            status.setText("当前版本：v" + CURRENT_VERSION);
-            status.setTextColor(Color.rgb(108, 116, 128));
-            status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            statusLp.topMargin = dp(context, 6);
-            card.addView(status, statusLp);
-
-            Button check = new Button(context);
-            check.setText("检查更新");
-            check.setAllCaps(false);
-            check.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            check.setTypeface(Typeface.DEFAULT_BOLD);
-            check.setTextColor(Color.rgb(44, 78, 190));
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(Color.rgb(235, 240, 255));
-            bg.setCornerRadius(dp(context, 10));
-            check.setBackground(bg);
-
-            Button github = new Button(context);
-            github.setText("GitHub");
-            github.setAllCaps(false);
-            github.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            github.setTypeface(Typeface.DEFAULT_BOLD);
-            github.setTextColor(Color.rgb(44, 78, 190));
-            GradientDrawable bgGithub = new GradientDrawable();
-            bgGithub.setColor(Color.rgb(235, 240, 255));
-            bgGithub.setCornerRadius(dp(context, 10));
-            github.setBackground(bgGithub);
-            github.setOnClickListener(v -> openUrl(context, PROJECT_URL));
-
-            LinearLayout buttons = new LinearLayout(context);
-            buttons.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams buttonsLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            buttonsLp.topMargin = dp(context, 10);
-            card.addView(buttons, buttonsLp);
-
-            LinearLayout.LayoutParams checkLp = new LinearLayout.LayoutParams(0, dp(context, 40), 1f);
-            buttons.addView(check, checkLp);
-            LinearLayout.LayoutParams githubLp = new LinearLayout.LayoutParams(0, dp(context, 40), 1f);
-            githubLp.leftMargin = dp(context, 10);
-            buttons.addView(github, githubLp);
-            check.setOnClickListener(v -> checkUpdate(context, status, check));
-        } catch (Throwable error) {
-            Bridge.logError("add update section", error);
-        }
+        SettingsStyle ui = new SettingsStyle(context);
+        LinearLayout row = ui.row();
+        Button check = link(ui, "检查更新", SettingsIcon.Shape.REFRESH);
+        Button github = link(ui, "GitHub", SettingsIcon.Shape.CODE);
+        addLink(ui, row, check);
+        View rule = new View(context);
+        rule.setBackgroundColor(ui.dark ? 0xff3a4254 : 0xffd9e0ed);
+        row.addView(rule, new LinearLayout.LayoutParams(ui.dp(1), ui.dp(14)));
+        addLink(ui, row, github);
+        parent.addView(row, ui.block(10));
+        TextView status = ui.text("", 12, ui.secondary, false);
+        status.setGravity(Gravity.CENTER);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        status.setVisibility(View.GONE);
+        status.setPadding(ui.dp(8), ui.dp(6), ui.dp(8), ui.dp(6));
+        parent.addView(status, ui.block(0));
+        check.setOnClickListener(v -> checkUpdate(status, check));
+        github.setOnClickListener(v -> openUrl(context, PROJECT_URL));
     }
 
-    private static void checkUpdate(Context context, TextView status, Button button) {
-        if (button != null) button.setEnabled(false);
-        status.setTextColor(Color.rgb(108, 116, 128));
-        status.setText("正在检查更新…");
-        final WeakReference<Context> contextRef = new WeakReference<>(context);
-        final WeakReference<TextView> statusRef = new WeakReference<>(status);
-        final WeakReference<Button> buttonRef = new WeakReference<>(button);
+    private static void addLink(SettingsStyle ui, LinearLayout row, Button button) {
+        // The equal-width slot centers the complete icon + text. Let Android measure the font.
+        LinearLayout slot = ui.row();
+        slot.setGravity(Gravity.CENTER);
+        slot.addView(button, new LinearLayout.LayoutParams(-2, -2));
+        row.addView(slot, ui.flex());
+    }
+
+    private static Button link(SettingsStyle ui, String label, SettingsIcon.Shape icon) {
+        Button b = ui.button(label, false);
+        b.setTextSize(13);
+        b.setTextColor(ui.secondary);
+        b.setBackground(ui.touch(Color.TRANSPARENT, 16));
+        b.setSingleLine(true);
+        b.setHorizontallyScrolling(false);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(ui.dp(6), ui.dp(6), ui.dp(6), ui.dp(6));
+        b.setCompoundDrawables(new SettingsIcon(icon, ui.secondary, ui.dp(17)), null, null, null);
+        b.setCompoundDrawablePadding(ui.dp(7));
+        return b;
+    }
+
+    private static void checkUpdate(TextView status, Button button) {
+        button.setEnabled(false);
+        showResult(status, "正在检查更新…", false);
+        WeakReference<TextView> statusRef = new WeakReference<>(status);
+        WeakReference<Button> buttonRef = new WeakReference<>(button);
         new Thread(() -> {
             String message;
             boolean hasUpdate = false;
-            String newVersion = "";
-            String body = "";
-            String url = RELEASES_PAGE;
             try {
-                JSONObject latest = fetchLatest();
-                String tag = latest.optString("tag_name", "").trim();
-                newVersion = tag.startsWith("v") || tag.startsWith("V") ? tag.substring(1) : tag;
-                if (newVersion.isEmpty()) throw new IOException("返回缺少 tag_name");
-                body = latest.optString("body", "");
-                // Never hand an arbitrary URL from a network response to the
-                // browser: only this project's GitHub pages are valid targets.
-                url = safeReleaseUrl(latest.optString("html_url", RELEASES_PAGE));
-                int cmp = compareVersions(newVersion, CURRENT_VERSION);
+                String version = stripVersionPrefix(fetchLatest());
+                int cmp = compareVersions(version, CURRENT_VERSION);
                 if (cmp > 0) {
                     hasUpdate = true;
-                    message = "发现新版本 v" + newVersion + "（当前 v" + CURRENT_VERSION + "）";
+                    message = "发现新版本 v" + version + "  ·  前往下载";
                 } else if (cmp < 0) {
-                    message = "当前已是最新版本（v" + CURRENT_VERSION + "，发布页 v" + newVersion + "）";
+                    message = "当前版本 v" + CURRENT_VERSION + " 高于已发布版本 v" + version;
                 } else {
                     message = "当前已是最新版本（v" + CURRENT_VERSION + "）";
                 }
-            } catch (Throwable error) {
-                message = "检查更新失败：" + error.getClass().getSimpleName()
-                        + (error.getMessage() == null ? "" : "：" + error.getMessage());
+            } catch (Exception error) {
+                message = "暂时无法检查更新，请稍后重试";
             }
-            final String finalMessage = message;
-            final boolean finalHasUpdate = hasUpdate;
-            final String finalVersion = newVersion;
-            final String finalBody = body;
-            final String finalUrl = url;
+            final String result = message;
+            final boolean available = hasUpdate;
             new Handler(Looper.getMainLooper()).post(() -> {
-                Context currentContext = contextRef.get();
-                TextView currentStatus = statusRef.get();
-                Button currentButton = buttonRef.get();
-                if (currentContext == null || currentStatus == null
-                        || !currentStatus.isAttachedToWindow()) return;
-                if (currentButton != null) currentButton.setEnabled(true);
-                currentStatus.setText(finalMessage);
-                currentStatus.setTextColor(finalHasUpdate
-                        ? Color.rgb(200, 60, 20) : Color.rgb(108, 116, 128));
-                if (finalHasUpdate) {
-                    showUpdateDialog(currentContext, finalVersion, finalBody, finalUrl);
-                }
+                TextView label = statusRef.get();
+                Button check = buttonRef.get();
+                if (check != null) check.setEnabled(true);
+                if (label != null && label.isAttachedToWindow()) showResult(label, result, available);
             });
         }, "doubao-update-check").start();
     }
 
-    private static void showUpdateDialog(Context context, String version, String body, String url) {
-        try {
-            String message = (body == null || body.trim().isEmpty())
-                    ? "点击「前往下载」打开 GitHub Releases 页面。" : body;
-            new AlertDialog.Builder(context)
-                    .setTitle("发现新版本 v" + version)
-                    .setMessage(message)
-                    .setPositiveButton("前往下载", (dialog, which) -> openUrl(context, url))
-                    .setNegativeButton("关闭", null)
-                    .show();
-        } catch (Throwable error) {
-            Bridge.logError("show update dialog", error);
-            try {
-                Toast.makeText(context, "发现新版本 v" + version, Toast.LENGTH_LONG).show();
-            } catch (Throwable ignored) {
-            }
-        }
+    static void showResult(TextView status, String result, boolean available) {
+        SettingsStyle ui = new SettingsStyle(status.getContext());
+        status.setText(result);
+        status.setTextColor(available ? ui.accent : ui.secondary);
+        status.setBackground(available ? ui.touch(ui.tint, 14) : null);
+        status.setMinimumHeight(available ? ui.dp(48) : 0);
+        status.setOnClickListener(available ? v -> openUrl(v.getContext(), RELEASES_PAGE) : null);
+        status.setClickable(available);
+        status.setFocusable(available);
+        status.setVisibility(View.VISIBLE);
+        // Only reveal a fresh result. Later section changes must not pull the user back to the footer.
+        status.post(() -> {
+            if (status.isShown()) status.requestRectangleOnScreen(new android.graphics.Rect(0, 0,
+                    status.getWidth(), status.getHeight()));
+        });
     }
 
     private static void openUrl(Context context, String url) {
@@ -259,36 +163,30 @@ public final class UpdateChecker {
         }
     }
 
-    /**
-     * Reads the latest release from github.com's public "releases/latest" page.
-     *
-     * <p>Do NOT call api.github.com here: the unauthenticated REST API is
-     * limited to 60 requests per hour per IP and answers HTTP 403 once the
-     * shared quota is spent (2.1.20/2.1.21 used to hit exactly that).  The
-     * github.com page instead answers 302 -> /releases/tag/<tag> with no
-     * such quota.
-     */
-    private static JSONObject fetchLatest() throws Exception {
+    /** Prefer GitHub Releases. The tag index is a fallback when both GitHub endpoints fail. */
+    private static String fetchLatest() throws Exception {
         final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TOTAL_TIMEOUT_MS);
         ExecutorService pool = Executors.newFixedThreadPool(3, r -> {
             Thread thread = new Thread(r, "doubao-update-source");
             thread.setDaemon(true);
             return thread;
         });
-        CompletionService<JSONObject> completed = new ExecutorCompletionService<>(pool);
-        completed.submit(() -> fetchFromJsdelivr(deadline));
-        completed.submit(() -> fetchFromReadmes(deadline));
+        CompletionService<String> completed = new ExecutorCompletionService<>(pool);
+        completed.submit(() -> requireTag(tagFromReleaseUrl(latestReleaseUrl(deadline))));
         completed.submit(() -> fetchFromGitHub(deadline));
+        Future<String> index = completed.submit(() -> fetchFromJsdelivr(deadline));
+        String fallback = null;
         Throwable lastError = null;
         try {
             for (int i = 0; i < 3; i++) {
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) break;
-                Future<JSONObject> result = completed.poll(remaining, TimeUnit.NANOSECONDS);
+                Future<String> result = completed.poll(remaining, TimeUnit.NANOSECONDS);
                 if (result == null) break;
                 try {
-                    JSONObject info = result.get();
-                    if (info != null) return info;
+                    String info = result.get();
+                    if (result != index) return info;
+                    fallback = info;
                 } catch (ExecutionException failure) {
                     lastError = failure.getCause();
                 }
@@ -296,11 +194,15 @@ public final class UpdateChecker {
         } finally {
             pool.shutdownNow();
         }
+        if (fallback != null) return fallback;
         throw lastError == null ? new IOException("所有更新源均失败") : asIOException(lastError);
     }
 
-    private static JSONObject fetchFromJsdelivr(long deadline) throws Exception {
-        JSONObject data = new JSONObject(fetchText(JSDELIVR_DATA, "application/json", deadline));
+    private static String fetchFromJsdelivr(long deadline) throws Exception {
+        return tagFromIndex(new JSONObject(fetchText(JSDELIVR_DATA, "application/json", deadline)));
+    }
+
+    static String tagFromIndex(JSONObject data) throws IOException {
         JSONArray versions = data.optJSONArray("versions");
         String best = "";
         if (versions != null) {
@@ -308,57 +210,36 @@ public final class UpdateChecker {
                 JSONObject item = versions.optJSONObject(i);
                 if (item == null) continue;
                 String candidate = item.optString("version", "").trim();
-                if (compareVersions(candidate, best) > 0) best = candidate;
+                if (isStableTag(candidate) && compareVersions(candidate, best) > 0) best = candidate;
             }
         }
         if (best.isEmpty()) throw new IOException("jsDelivr 未返回版本");
-        return releaseInfo(best);
+        return best;
     }
 
-    private static JSONObject fetchFromReadmes(long deadline) throws Exception {
-        Throwable lastError = null;
-        String[] urls = new String[]{JSDELIVR_README, FASTLY_README, GCORE_README,
-                STATICALLY_README, GITHACK_README, RAW_README};
-        for (String url : urls) {
-            if (deadline - System.nanoTime() <= 0) break;
-            try {
-                String tag = extractVersionNumber(fetchText(url, "text/plain", deadline));
-                if (tag != null && !tag.isEmpty()) return releaseInfo(tag);
-            } catch (Throwable error) {
-                lastError = error;
-            }
-        }
-        throw lastError == null ? new IOException("README 更新源均失败") : asIOException(lastError);
+    private static String fetchFromGitHub(long deadline) throws Exception {
+        return tagFromApi(new JSONObject(fetchText(GITHUB_API, "application/json", deadline)));
     }
 
-    private static JSONObject fetchFromGitHub(long deadline) throws Exception {
-        Throwable lastError = null;
-        try {
-            JSONObject api = new JSONObject(fetchText(GITHUB_API, "application/json", deadline));
-            String tag = api.optString("tag_name", "").trim();
-            if (!tag.isEmpty()) return releaseInfo(tag);
-        } catch (Throwable error) {
-            lastError = error;
-        }
-        try {
-            Response response = fetch(RELEASES_PAGE, "text/html,application/xhtml+xml", deadline);
-            String tag = extractTag(response.url);
-            if (tag == null || tag.isEmpty()) tag = extractTagFromHtml(response.text);
-            if (tag != null && !tag.isEmpty()) return releaseInfo(tag);
-        } catch (Throwable error) {
-            lastError = error;
-        }
-        throw lastError == null ? new IOException("GitHub 更新源均失败") : asIOException(lastError);
+    static String tagFromApi(JSONObject api) throws IOException {
+        if (api.optBoolean("draft") || api.optBoolean("prerelease")) throw new IOException("非正式发布");
+        return requireTag(api.optString("tag_name", "").trim());
     }
 
-    private static JSONObject releaseInfo(String rawTag) throws Exception {
-        String tag = rawTag == null ? "" : rawTag.trim();
-        if (!tag.startsWith("v") && !tag.startsWith("V")) tag = "v" + tag;
-        JSONObject info = new JSONObject();
-        info.put("tag_name", tag);
-        info.put("body", "");
-        info.put("html_url", "https://github.com/" + REPO + "/releases/tag/" + tag);
-        return info;
+    static boolean isStableTag(String tag) {
+        return tag != null && STABLE_TAG.matcher(tag).matches();
+    }
+
+    static String tagFromReleaseUrl(String url) {
+        String prefix = PROJECT_URL + "/releases/tag/";
+        if (url == null || !url.startsWith(prefix)) return null;
+        String tag = url.substring(prefix.length());
+        return isStableTag(tag) ? tag : null;
+    }
+
+    private static String requireTag(String tag) throws IOException {
+        if (!isStableTag(tag)) throw new IOException("未找到正式版本标签");
+        return tag;
     }
 
     private static IOException asIOException(Throwable error) {
@@ -368,47 +249,38 @@ public final class UpdateChecker {
                 + (detail == null || detail.isEmpty() ? "" : ": " + detail), error);
     }
 
-    private static String safeReleaseUrl(String url) {
-        if (url != null && url.startsWith("https://github.com/" + REPO + "/")) {
-            return url;
-        }
-        return RELEASES_PAGE;
+    private static HttpURLConnection connection(String url, String accept, long deadline) throws IOException {
+        int timeout = Math.min(REQUEST_TIMEOUT_MS, remainingTimeoutMillis(deadline));
+        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        connection.setConnectTimeout(timeout);
+        connection.setReadTimeout(timeout);
+        connection.setRequestProperty("Accept", accept);
+        connection.setRequestProperty("User-Agent", "DoubaoGestureLSP/" + CURRENT_VERSION);
+        return connection;
     }
 
-    private static String extractVersionNumber(String text) {
-        if (text == null) return null;
-        Matcher m = VERSION_NUMBER.matcher(text);
-        String best = null;
-        while (m.find()) {
-            String candidate = m.group();
-            if (best == null || compareVersions(candidate, best) > 0) best = candidate;
-        }
-        return best;
-    }
-
-    private static String fetchText(String url, String accept, long deadline) throws Exception {
-        return fetch(url, accept, deadline).text;
-    }
-
-    private static Response fetch(String url, String accept, long deadline) throws Exception {
-        HttpURLConnection connection = null;
+    private static String latestReleaseUrl(long deadline) throws IOException {
+        HttpURLConnection connection = connection(RELEASES_PAGE, "text/html", deadline);
         try {
-            int timeout = remainingTimeoutMillis(deadline);
-            connection = (HttpURLConnection) new URL(url).openConnection();
-            connection.setRequestMethod("GET");
-            connection.setConnectTimeout(Math.min(REQUEST_TIMEOUT_MS, timeout));
-            connection.setReadTimeout(Math.min(REQUEST_TIMEOUT_MS, timeout));
+            connection.setRequestMethod("HEAD");
             connection.setInstanceFollowRedirects(true);
-            connection.setRequestProperty("Accept", accept);
-            connection.setRequestProperty("User-Agent", "DoubaoGestureLSP/" + CURRENT_VERSION);
             int code = connection.getResponseCode();
-            InputStream stream = code >= 200 && code < 300
-                    ? connection.getInputStream() : connection.getErrorStream();
-            String text = readAll(stream, deadline);
             if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
-            return new Response(text, connection.getURL().toString());
+            return connection.getURL().toString();
         } finally {
-            if (connection != null) connection.disconnect();
+            connection.disconnect();
+        }
+    }
+
+    private static String fetchText(String url, String accept, long deadline) throws IOException {
+        HttpURLConnection connection = connection(url, accept, deadline);
+        try {
+            connection.setInstanceFollowRedirects(true);
+            int code = connection.getResponseCode();
+            if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
+            return readAll(connection.getInputStream(), deadline);
+        } finally {
+            connection.disconnect();
         }
     }
 
@@ -417,43 +289,6 @@ public final class UpdateChecker {
         if (remaining <= 0) throw new SocketTimeoutException("更新检查超时");
         long millis = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remaining));
         return (int) Math.min(Integer.MAX_VALUE, millis);
-    }
-
-    private static final class Response {
-        final String text;
-        final String url;
-
-        Response(String text, String url) {
-            this.text = text;
-            this.url = url;
-        }
-    }
-
-    private static String extractTag(String url) {
-        if (url == null) return null;
-        int at = url.indexOf("/releases/tag/");
-        if (at < 0) return null;
-        String tag = url.substring(at + "/releases/tag/".length());
-        int cut = tag.length();
-        for (int i = 0; i < tag.length(); i++) {
-            char c = tag.charAt(i);
-            if (c == '?' || c == '#' || c == '/' || c == '&') { cut = i; break; }
-        }
-        try {
-            return URLDecoder.decode(tag.substring(0, cut), "UTF-8");
-        } catch (Throwable ignored) {
-            return tag.substring(0, cut);
-        }
-    }
-
-    private static String extractTagFromHtml(String html) {
-        if (html == null) return null;
-        try {
-            Matcher m = RELEASE_TAG.matcher(html);
-            if (m.find()) return URLDecoder.decode(m.group(1), "UTF-8");
-        } catch (Throwable ignored) {
-        }
-        return null;
     }
 
     static String readAll(InputStream stream, long deadlineNanos) throws IOException {

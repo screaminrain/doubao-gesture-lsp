@@ -400,7 +400,7 @@ public final class Bridge {
     }
 
     // ---------------------------------------------------------------------
-    // Host reflection helpers (target is official Doubao IME 1.5.10)
+    // Host reflection helpers (official Doubao IME 1.5.11.12 / 1.5.13.12)
     // ---------------------------------------------------------------------
     private static volatile long keyboardJniRetryAt;
 

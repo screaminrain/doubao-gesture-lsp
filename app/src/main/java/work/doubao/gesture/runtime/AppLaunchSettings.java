@@ -2,13 +2,11 @@ package work.doubao.gesture.runtime;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.graphics.Color;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.ViewGroup;
-import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -94,6 +92,7 @@ public final class AppLaunchSettings {
                                   Spinner action) {
         if (context == null || parent == null) return;
         try {
+            SettingsStyle ui = new SettingsStyle(context);
             boundKeyCode = keyCode;
             actionSpinner = action;
 
@@ -102,12 +101,10 @@ public final class AppLaunchSettings {
             String act = readPref(context, actKey(keyCode));
             activityName = (act == null || act.isEmpty() || "none".equals(act)) ? null : act;
 
-            parent.addView(label(context, "打开应用", 14, Color.rgb(32, 36, 43)));
-
             TextView hint = label(context,
                     "下滑该按键时启动所选应用，可选择以小窗方式打开。"
                             + "「自定义下滑指令」里的 app:<包名> 命令也使用这里的小窗模式。",
-                    12, Color.rgb(108, 116, 128));
+                    12, ui.secondary);
             LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             hintLp.topMargin = dp(context, 4);
@@ -123,7 +120,8 @@ public final class AppLaunchSettings {
             EditText pkgEt = new EditText(context);
             pkgEt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             pkgEt.setSingleLine(true);
-            pkgEt.setHint("应用包名，例如 com.tencent.mm");
+            pkgEt.setHint("应用包名");
+            ui.styleInput(pkgEt);
             if (!TextUtils.isEmpty(pkg) && !"none".equals(pkg)) {
                 pkgEt.setText(pkg);
             }
@@ -147,10 +145,7 @@ public final class AppLaunchSettings {
                 }
             });
 
-            Button pick = new Button(context);
-            pick.setText("选择应用");
-            pick.setAllCaps(false);
-            pick.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            Button pick = ui.button("选择应用", true);
             LinearLayout.LayoutParams pickLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             pickLp.leftMargin = dp(context, 8);
@@ -165,30 +160,18 @@ public final class AppLaunchSettings {
             LinearLayout.LayoutParams modeLabelLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             modeLabelLp.topMargin = dp(context, 10);
-            parent.addView(label(context, "小窗口模式", 13, Color.rgb(32, 36, 43)), modeLabelLp);
+            parent.addView(label(context, "小窗口模式", 13, ui.ink), modeLabelLp);
 
             String[] entries = new String[]{
-                    "不使用小窗（全屏打开）",
+                    "全屏打开",
                     "小窗模式"
             };
-            ArrayAdapter<String> adapter = new ArrayAdapter<>(context,
-                    android.R.layout.simple_spinner_item, entries);
-            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-            Spinner spinner = new Spinner(context);
-            spinner.setAdapter(adapter);
-            parent.addView(spinner);
+            int position = AppLauncher.SPEC_OFF.equals(mode) ? POS_OFF : POS_AUTO;
+            Spinner spinner = ui.picker(entries, position);
+            parent.addView(spinner, ui.block(6));
             modeSpinner = spinner;
 
-            int position = POS_AUTO;
-            if (AppLauncher.SPEC_OFF.equals(mode)) {
-                position = POS_OFF;
-            }
-            spinner.setSelection(position, false);
-
-            Button test = new Button(context);
-            test.setText("测试启动");
-            test.setAllCaps(false);
-            test.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            Button test = ui.button("测试启动", false);
             LinearLayout.LayoutParams testLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             testLp.topMargin = dp(context, 8);
@@ -206,7 +189,7 @@ public final class AppLaunchSettings {
             });
 
             final TextView capability = label(context, "正在检测小窗能力…",
-                    12, Color.RED);
+                    12, ui.secondary);
             LinearLayout.LayoutParams capabilityLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             capabilityLp.topMargin = dp(context, 6);
@@ -225,16 +208,13 @@ public final class AppLaunchSettings {
             TextView overlayHint = label(context,
                     "若部分应用打不开，请给「豆包下滑手势」授予悬浮窗权限："
                             + "模块进程需要它才能在后台启动输入法看不见的应用。",
-                    12, Color.RED);
+                    12, ui.secondary);
             LinearLayout.LayoutParams overlayHintLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             overlayHintLp.topMargin = dp(context, 6);
             parent.addView(overlayHint, overlayHintLp);
 
-            Button overlay = new Button(context);
-            overlay.setText("授予悬浮窗权限");
-            overlay.setAllCaps(false);
-            overlay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            Button overlay = ui.button("授予悬浮窗权限", false);
             LinearLayout.LayoutParams overlayLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             overlayLp.topMargin = dp(context, 6);

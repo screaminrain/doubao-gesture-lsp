@@ -8,7 +8,6 @@ import android.content.res.Configuration;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 
 import org.junit.Test;
@@ -16,8 +15,6 @@ import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
-
-import java.lang.reflect.Method;
 
 import swipe.SwipeSettingsUI;
 
@@ -42,22 +39,16 @@ public class SwipeSettingsLayoutTest {
         cfg.fontScale = fontScale;
         activity.getResources().updateConfiguration(cfg, activity.getResources().getDisplayMetrics());
 
-        LinearLayout root = new LinearLayout(activity);
-        root.setOrientation(LinearLayout.VERTICAL);
-        Method m26 = SwipeSettingsUI.class.getDeclaredMethod(
-                "create26KeySettings", LinearLayout.class, android.content.Context.class);
-        m26.setAccessible(true);
-        m26.invoke(null, root, activity);
-
-        // Expand the 26-key section through its header, like a user tap.
-        ViewGroup card = (ViewGroup) root.getChildAt(0);
-        card.getChildAt(0).performClick();
-        LinearLayout sectionContent = (LinearLayout) root.getChildAt(1);
-        assertEquals(View.VISIBLE, sectionContent.getVisibility());
-
+        SwipeSettingsUI.createSettingsUI(activity);
+        ViewGroup root = activity.findViewById(android.R.id.content);
+        assertTrue(((View) find(root, "按键配置").getParent()).performClick());
+        TextView tab = find(root, "26 键");
+        assertTrue(tab.performClick());
+        assertTrue(tab.isSelected());
         measureExact(root, 1080, 2400);
-
-        LinearLayout rows = (LinearLayout) sectionContent.getChildAt(0);
+        TextView q = find(root, "Q");
+        assertTrue(q.isShown());
+        LinearLayout rows = (LinearLayout) q.getParent().getParent().getParent().getParent();
         assertEquals(3, rows.getChildCount());
         String[] expected = {"QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
         int previousBottom = 0;
@@ -90,6 +81,18 @@ public class SwipeSettingsLayoutTest {
         }
     }
 
+    private static TextView find(View view, String label) {
+        if (view instanceof TextView && label.contentEquals(((TextView) view).getText())) return (TextView) view;
+        if (view instanceof ViewGroup) {
+            ViewGroup parent = (ViewGroup) view;
+            for (int i = 0; i < parent.getChildCount(); ++i) {
+                TextView result = find(parent.getChildAt(i), label);
+                if (result != null) return result;
+            }
+        }
+        return null;
+    }
+
     private static void measureExact(View view, int width, int height) {
         int ws = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY);
         int hs = View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY);
@@ -97,5 +100,3 @@ public class SwipeSettingsLayoutTest {
         view.layout(0, 0, view.getMeasuredWidth(), view.getMeasuredHeight());
     }
 }
-
-

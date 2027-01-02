@@ -7,6 +7,8 @@ import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner.class)
+@org.robolectric.annotation.Config(sdk = 35)
 public class HostBridgeServiceTest {
     @Test
     public void onlyHostAndModulePackagesAreTrusted() {
@@ -41,5 +43,12 @@ public class HostBridgeServiceTest {
                 new String[]{new String(new char[256]).replace('\0', 'a')}));
         assertTrue(HostBridgeService.validIconPackages(
                 new String[]{"com.example.one", "com.example.two"}));
+    }
+
+    @Test
+    public void serviceIsBindOnlyAndNeverAutoRestarted() {
+        android.app.Service service = org.robolectric.Robolectric
+                .buildService(HostBridgeService.class).create().get();
+        assertEquals(android.app.Service.START_NOT_STICKY, service.onStartCommand(null, 0, 1));
     }
 }

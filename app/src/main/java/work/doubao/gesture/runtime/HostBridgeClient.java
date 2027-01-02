@@ -56,6 +56,28 @@ final class HostBridgeClient {
         }
     }
 
+    /** The service shuts down after the last client has unbound. Call off the UI thread. */
+    static boolean requestModuleExit(Context app) {
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        Bound bound = null;
+        try {
+            bound = bind(app);
+            if (bound.binder == null) return false;
+            data.writeInterfaceToken(HostBridgeService.DESCRIPTOR);
+            if (!bound.binder.transact(HostBridgeService.TRANSACTION_EXIT_MODULE, data, reply, 0)) return false;
+            reply.readException();
+            return reply.readInt() == HostBridgeService.RESULT_OK;
+        } catch (Exception error) {
+            Bridge.logError("request module exit", error);
+            return false;
+        } finally {
+            if (bound != null) unbind(app, bound.connection);
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
     static boolean requestAppList(Context context, String token, int flags) {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();

@@ -10,7 +10,6 @@ import android.content.pm.ResolveInfo;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Color;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
@@ -530,15 +529,16 @@ public final class AppPicker {
                 texts.setLayoutParams(new LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+                SettingsStyle ui = new SettingsStyle(context);
                 TextView label = new TextView(context);
                 label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-                label.setTextColor(Color.rgb(32, 36, 43));
+                label.setTextColor(ui.ink);
                 label.setSingleLine(true);
                 texts.addView(label);
 
                 TextView pkg = new TextView(context);
                 pkg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-                pkg.setTextColor(Color.rgb(108, 116, 128));
+                pkg.setTextColor(ui.secondary);
                 pkg.setSingleLine(true);
                 texts.addView(pkg);
 
@@ -644,11 +644,13 @@ public final class AppPicker {
             }
             final boolean canUnregister = registered;
 
+            SettingsStyle ui = new SettingsStyle(context);
             LinearLayout root = new LinearLayout(context);
             root.setOrientation(LinearLayout.VERTICAL);
             root.setPadding(dp(context, 16), dp(context, 12), dp(context, 16), dp(context, 4));
 
             EditText search = new EditText(context);
+            ui.styleInput(search);
             search.setHint("搜索应用");
             search.setSingleLine(true);
             search.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -658,7 +660,7 @@ public final class AppPicker {
             final TextView status = new TextView(context);
             status.setText("正在加载应用列表…");
             status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            status.setTextColor(Color.rgb(108, 116, 128));
+            status.setTextColor(ui.secondary);
             LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             statusLp.topMargin = dp(context, 6);
@@ -672,7 +674,7 @@ public final class AppPicker {
             list.setAdapter(adapter);
             root.addView(list);
 
-            final AlertDialog dialog = new AlertDialog.Builder(context)
+            final AlertDialog dialog = ui.dialog()
                     .setTitle("选择应用")
                     .setView(root)
                     .setNegativeButton("取消", null)
@@ -723,6 +725,7 @@ public final class AppPicker {
             });
 
             dialog.show();
+            ui.decorate(dialog);
 
             final Handler main = new Handler(Looper.getMainLooper());
             Thread worker = new Thread(() -> {
@@ -801,12 +804,12 @@ public final class AppPicker {
                         if (finalItems.isEmpty()) {
                             status.setText("未找到可启动的应用");
                         } else if (finalSource.startsWith("本进程")) {
-                            status.setTextColor(Color.RED);
+                            status.setTextColor(ui.danger);
                             status.setText("共 " + finalItems.size() + " 个应用（本进程受限，列表不全）。"
                                     + "请先点一次桌面上的「豆包下滑手势」图标，再重新打开本对话框；"
                                     + "或给「豆包输入法」授予 root。");
                         } else {
-                            status.setTextColor(Color.rgb(108, 116, 128));
+                            status.setTextColor(ui.secondary);
                             status.setText("共 " + finalItems.size() + " 个应用（来源：" + finalSource + "）");
                         }
                     } catch (Throwable error) {

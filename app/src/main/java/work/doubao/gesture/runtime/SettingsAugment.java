@@ -5,22 +5,15 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
-import android.view.ViewParent;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
-import android.widget.TableLayout;
-import android.widget.TableRow;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -66,234 +59,90 @@ public final class SettingsAugment {
         return Math.round(value * context.getResources().getDisplayMetrics().density);
     }
 
-    private static int statusBarHeight(Context context) {
-        try {
-            int id = context.getResources().getIdentifier("status_bar_height", "dimen", "android");
-            if (id > 0) return context.getResources().getDimensionPixelSize(id);
-        } catch (Throwable ignored) {
-        }
-        return dp(context, 24);
+    /** Only the settings screen inside the IME can close the keyboard process. */
+    public static void addSettingsFooter(LinearLayout parent, Activity activity) {
+        UpdateChecker.addSection(parent, activity);
+        SettingsStyle ui = new SettingsStyle(activity);
+        LinearLayout exitHolder = ui.stack();
+        exitHolder.setGravity(Gravity.CENTER_HORIZONTAL);
+        buildExitButton(exitHolder, activity);
+        parent.addView(exitHolder, new SettingsStyle(activity).block(6));
     }
 
-    /** Called from the patched swipe.SwipeSettingsUI.createSettingsUI(). */
-    public static void addBackupSection(LinearLayout parent, Activity activity) {
-        try {
-            Context context = activity;
-            repairScrollContainer(parent, context);
-            // The donor screen had a tall disclaimer at the top. After it was
-            // removed, the first collapsible row sat underneath the status bar
-            // / cutout and its touches were intercepted by the system bar.
-            // Move the retained content below the inset with a visual gap.
-            parent.setPadding(dp(context, 16), statusBarHeight(context) + dp(context, 12),
-                    dp(context, 16), dp(context, 20));
-            tuneTopSections(parent, context);
-            addTestInputCard(parent, context);
-            // Flexible spacer between the 4 top sections and the bottom cards
-            // so "备份与恢复" and "检测更新" stay anchored to the bottom.
-            View spacer = new View(context);
-            parent.addView(spacer, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-            LinearLayout card = new LinearLayout(context);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setPadding(dp(context, 16), dp(context, 14), dp(context, 16), dp(context, 14));
-            GradientDrawable background = new GradientDrawable();
-            background.setColor(Color.WHITE);
-            background.setCornerRadius(dp(context, 12));
-            card.setBackground(background);
-            card.setElevation(dp(context, 1));
-            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            cardLp.setMargins(dp(context, 16), dp(context, 8), dp(context, 16), dp(context, 6));
-            parent.addView(card, cardLp);
-
-            TextView title = new TextView(context);
-            title.setText("备份与恢复");
-            title.setTextColor(Color.rgb(32, 36, 43));
-            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-            title.setTypeface(Typeface.DEFAULT_BOLD);
-            card.addView(title);
-
-            TextView hint = new TextView(context);
-            hint.setText("备份 9 键和 26 键的下滑动作、滑选阈值和速度、自定义指令、标签和上滑符号。恢复会替换现有手势配置。");
-            hint.setTextColor(Color.rgb(108, 116, 128));
-            hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            hint.setLineSpacing(dp(context, 2), 1f);
-            LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            hintLp.topMargin = dp(context, 6);
-            card.addView(hint, hintLp);
-
-            LinearLayout buttons = new LinearLayout(context);
-            buttons.setOrientation(LinearLayout.HORIZONTAL);
-            buttons.setGravity(Gravity.CENTER_VERTICAL);
-            LinearLayout.LayoutParams buttonsLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            buttonsLp.topMargin = dp(context, 10);
-
-            Button export = makeButton(context, "备份配置", Color.rgb(70, 108, 255), Color.WHITE);
-            export.setOnClickListener(v -> startExport(activity));
-            buttons.addView(export, new LinearLayout.LayoutParams(0, dp(context, 40), 1f));
-
-            Button restore = makeButton(context, "恢复配置", Color.rgb(235, 240, 255), Color.rgb(44, 78, 190));
-            LinearLayout.LayoutParams restoreLp = new LinearLayout.LayoutParams(0, dp(context, 40), 1f);
-            restoreLp.leftMargin = dp(context, 8);
-            restore.setOnClickListener(v -> startImport(activity));
-            buttons.addView(restore, restoreLp);
-            card.addView(buttons, buttonsLp);
-
-            // 2.1.20: bottom-of-settings update check (GitHub Releases API, no server).
-            UpdateChecker.addSection(parent, activity);
-        } catch (Throwable error) {
-            Bridge.logError("add backup section", error);
-        }
+    private static void buildExitButton(LinearLayout exit, Activity activity) {
+        SettingsStyle ui = new SettingsStyle(activity);
+        exit.setGravity(Gravity.CENTER_HORIZONTAL);
+        Button stop = ui.button("结束豆包输入法", false);
+        stop.setTextColor(ui.danger);
+        stop.setBackground(ui.touch(ui.dark ? 0xff412933 : 0xffffebec, 24));
+        stop.setCompoundDrawables(new SettingsIcon(SettingsIcon.Shape.POWER, ui.danger, ui.dp(18)),
+                null, null, null);
+        stop.setCompoundDrawablePadding(ui.dp(7));
+        stop.setPadding(ui.dp(20), ui.dp(8), ui.dp(20), ui.dp(8));
+        stop.setFilterTouchesWhenObscured(true);
+        stop.setContentDescription("结束豆包输入法和手势模块");
+        stop.setOnClickListener(v -> {
+            if (pendingRequest != REQ_NONE || backupBusy.get()) {
+                toast(activity, "请等备份或恢复完成后再结束输入法");
+                return;
+            }
+            SettingsExit.request(activity, stop, PREFS);
+        });
+        exit.addView(stop, new LinearLayout.LayoutParams(-2, -2));
+        TextView note = ui.text("同时结束手势模块，保留已保存的配置", 12, ui.muted, false);
+        note.setGravity(Gravity.CENTER);
+        exit.addView(note, ui.block(8));
     }
 
-    /** Test field at the top so keyboard gestures can be tried without leaving settings. */
-    private static void addTestInputCard(LinearLayout parent, Context context) {
-        LinearLayout card = new LinearLayout(context);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(context, 16), dp(context, 14), dp(context, 16), dp(context, 14));
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(Color.WHITE);
-        background.setCornerRadius(dp(context, 12));
-        card.setBackground(background);
-        card.setElevation(dp(context, 1));
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cardLp.setMargins(dp(context, 10), 0, dp(context, 10), dp(context, 8));
-        parent.addView(card, 0, cardLp);
-
-        TextView title = new TextView(context);
-        title.setText("测试输入框");
-        title.setTextColor(Color.rgb(32, 36, 43));
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        card.addView(title);
-
-        EditText input = new EditText(context);
-        input.setHint("点这里唤起键盘，测试下滑 / 滑选 / 上滑符号");
+    public static LinearLayout testInput(Activity activity) {
+        SettingsStyle ui = new SettingsStyle(activity);
+        LinearLayout row = ui.row();
+        row.setBackground(ui.round(ui.surface, 18));
+        row.setPadding(ui.dp(16), ui.dp(3), ui.dp(4), ui.dp(3));
+        row.addView(SettingsIcon.view(ui, SettingsIcon.Shape.KEYBOARD, ui.accent, 23), ui.square(24));
+        EditText input = new EditText(activity);
+        input.setHint("点这里试打，测试滑动手势");
+        input.setContentDescription("测试输入框");
         input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         input.setSingleLine(true);
-        input.setPadding(dp(context, 12), dp(context, 10), dp(context, 12), dp(context, 10));
-        GradientDrawable fieldBg = new GradientDrawable();
-        fieldBg.setColor(Color.rgb(244, 247, 252));
-        fieldBg.setCornerRadius(dp(context, 10));
-        input.setBackground(fieldBg);
-        LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        inputLp.topMargin = dp(context, 10);
-        card.addView(input, inputLp);
+        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        input.setBackground(null);
+        input.setTextColor(ui.ink);
+        input.setHintTextColor(ui.muted);
+        input.setMinimumHeight(ui.dp(48));
+        input.setPadding(ui.dp(12), ui.dp(6), 0, ui.dp(6));
+        row.addView(input, ui.flex());
+        View clear = SettingsIcon.view(ui, SettingsIcon.Shape.CLOSE, ui.muted, 19);
+        clear.setBackground(ui.touch(Color.TRANSPARENT, 22));
+        clear.setContentDescription("清空测试内容");
+        clear.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        clear.setVisibility(View.GONE);
+        clear.setOnClickListener(v -> input.getText().clear());
+        row.addView(clear, ui.square(46));
+        input.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(android.text.Editable s) {
+                clear.setVisibility(s.length() == 0 ? View.GONE : View.VISIBLE);
+            }
+        });
+        return row;
     }
 
-    /**
-     * Legacy 1.5.10 runtime still uses TableRow spacer views with height=WRAP_CONTENT
-     * and non-zero weight, which lets LinearLayout's vertical weight pass stretch the
-     * spacer to fill the viewport and push the third key row and later cards off-screen.
-     * Give those spacers a 1px fixed height while keeping their horizontal weight.
-     */
-    private static void repairScrollContainer(LinearLayout parent, Context context) {
-        try {
-            ViewParent parentView = parent.getParent();
-            if (parentView instanceof ScrollView) {
-                parent.setLayoutParams(new ScrollView.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            }
-            for (int i = 0; i < parent.getChildCount(); i++) {
-                repairTableRows(parent.getChildAt(i), context);
-            }
-        } catch (Throwable error) {
-            Bridge.logError("repair settings scroll container", error);
-        }
-    }
-
-    private static void repairTableRows(View view, Context context) {
-        if (!(view instanceof ViewGroup)) return;
-        ViewGroup group = (ViewGroup) view;
-        if (view instanceof TableLayout) {
-            for (int r = 0; r < group.getChildCount(); r++) {
-                View rowView = group.getChildAt(r);
-                if (!(rowView instanceof TableRow)) continue;
-                TableRow row = (TableRow) rowView;
-                for (int c = 0; c < row.getChildCount(); c++) {
-                    View cell = row.getChildAt(c);
-                    ViewGroup.LayoutParams raw = cell.getLayoutParams();
-                    if (raw instanceof TableRow.LayoutParams
-                            && raw.width == 0 && ((TableRow.LayoutParams) raw).weight > 0f
-                            && !(cell instanceof TextView) && !(cell instanceof Button)) {
-                        ViewGroup.LayoutParams lp = new TableRow.LayoutParams(0, Math.max(1, Math.round(context.getResources().getDisplayMetrics().density)), ((TableRow.LayoutParams) raw).weight);
-                        cell.setLayoutParams(lp);
-                    }
-                }
-            }
-        }
-        for (int i = 0; i < group.getChildCount(); i++) {
-            repairTableRows(group.getChildAt(i), context);
-        }
-    }
-
-    /** 2.1.23: shrink the four top collapsible bars and move them toward the centre. */
-    private static void tuneTopSections(LinearLayout parent, Context context) {
-        try {
-            // createSettingsUI adds 4 collapsible sections, each contributing two
-            // children: the header MaterialCardView and its collapsible body LinearLayout.
-            int sectionCount = Math.min(4, parent.getChildCount() / 2);
-            for (int s = 0; s < sectionCount; s++) {
-                View cardView = parent.getChildAt(s * 2);
-                View bodyView = parent.getChildAt(s * 2 + 1);
-                for (View child : new View[]{cardView, bodyView}) {
-                    if (!(child.getLayoutParams() instanceof LinearLayout.LayoutParams)) continue;
-                    LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) child.getLayoutParams();
-                    lp.leftMargin = dp(context, 30);
-                    lp.rightMargin = dp(context, 30);
-                    if (child == cardView) {
-                        lp.topMargin = dp(context, s == 0 ? 40 : 6);
-                        lp.bottomMargin = dp(context, 2);
-                    } else {
-                        lp.topMargin = 0;
-                        lp.bottomMargin = dp(context, s == sectionCount - 1 ? 28 : 6);
-                    }
-                    child.setLayoutParams(lp);
-                }
-            }
-            for (int i = 0; i < parent.getChildCount(); i++) {
-                View child = parent.getChildAt(i);
-                if (child instanceof ViewGroup) {
-                    ViewGroup group = (ViewGroup) child;
-                    if (group instanceof com.google.android.material.card.MaterialCardView
-                            && group.getChildCount() == 1) {
-                        View inner = group.getChildAt(0);
-                        if (inner instanceof ViewGroup) {
-                            ViewGroup innerGroup = (ViewGroup) inner;
-                            for (int j = 0; j < innerGroup.getChildCount(); j++) {
-                                View innerChild = innerGroup.getChildAt(j);
-                                if (innerChild instanceof TextView) {
-                                    ((TextView) innerChild).setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-                                }
-                            }
-                            inner.setPadding(dp(context, 20), dp(context, 12),
-                                    dp(context, 20), dp(context, 12));
-                        }
-                    }
-                }
-            }
-        } catch (Throwable error) {
-            Bridge.logError("tune top sections", error);
-        }
-    }
-
-    private static Button makeButton(Context context, String text, int background, int foreground) {
-        Button button = new Button(context);
-        button.setText(text);
-        button.setAllCaps(false);
-        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        button.setTypeface(Typeface.DEFAULT_BOLD);
-        button.setTextColor(foreground);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(background);
-        bg.setCornerRadius(dp(context, 10));
-        button.setBackground(bg);
-        return button;
+    public static void addBackupControls(LinearLayout card, Activity activity) {
+        SettingsStyle ui = new SettingsStyle(activity);
+        card.addView(ui.text("备份按键动作、滑选阈值和速度、自定义指令、标签和上滑符号。", 14, ui.secondary, false), ui.block(6));
+        card.addView(ui.text("恢复会替换现有手势配置。", 13, ui.danger, false), ui.block(6));
+        LinearLayout buttons = ui.row();
+        Button export = ui.button("备份配置", true);
+        export.setOnClickListener(v -> startExport(activity));
+        buttons.addView(export, ui.flex());
+        Button restore = ui.button("恢复配置", false);
+        restore.setOnClickListener(v -> startImport(activity));
+        LinearLayout.LayoutParams restoreLp = ui.flex();
+        restoreLp.leftMargin = ui.dp(10);
+        buttons.addView(restore, restoreLp);
+        card.addView(buttons, ui.block(16));
     }
 
     private static void startExport(Activity activity) {

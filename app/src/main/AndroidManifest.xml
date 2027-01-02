@@ -16,6 +16,7 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
@@ -24,7 +25,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="为官方豆包输入法 1.5.10 / 1.5.11 / 1.5.13 提供滑动手势和键帽标签，1.5.11 起支持文字编辑面板" />
+            android:value="为官方豆包输入法 1.5.11.12 / 1.5.13.12 提供滑动手势、键帽标签与文字编辑面板（不支持 1.5.10）" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />

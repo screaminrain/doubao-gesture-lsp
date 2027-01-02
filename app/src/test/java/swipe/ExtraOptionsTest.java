@@ -2,7 +2,7 @@ package swipe;
 
 import static org.junit.Assert.*;
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import org.junit.After;
 import org.junit.Test;
@@ -12,7 +12,7 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
-import org.robolectric.shadows.ShadowAlertDialog;
+import work.doubao.gesture.runtime.SettingsStyle;
 import work.doubao.gesture.runtime.PerformanceDiagnostics;
 
 @RunWith(RobolectricTestRunner.class)
@@ -62,16 +62,23 @@ public class ExtraOptionsTest {
 
     @Test public void speedPickerDoesNotWriteOnOpenAndPersistsOnlyChosenSpeed() {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
-        TextView value = new TextView(activity);
+        SettingsStyle ui = new SettingsStyle(activity);
+        LinearLayout group = ui.stack();
         saved = "none";
-        SwipeSettingsUI.showSpeedPicker(activity, value);
-        AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
-        assertEquals(0, dialog.getListView().getCheckedItemPosition());
+        SwipeSettingsUI.speedPicker(ui, group);
+        LinearLayout header = (LinearLayout) group.getChildAt(0);
+        LinearLayout options = (LinearLayout) group.getChildAt(1);
+        assertEquals(LinearLayout.GONE, options.getVisibility());
+        assertTrue(header.performClick());
+        assertEquals(LinearLayout.VISIBLE, options.getVisibility());
+        assertTrue(options.getChildAt(0).isSelected());
         assertEquals("none", saved);
-        dialog.getListView().performItemClick(null, 3, 3);
+        assertTrue(options.getChildAt(3).performClick());
         assertEquals("adaptive", saved);
-        assertEquals("自适应", value.getText().toString());
-        SwipeSettingsUI.showSpeedPicker(activity, value);
-        assertEquals(3, ShadowAlertDialog.getLatestAlertDialog().getListView().getCheckedItemPosition());
+        assertEquals("自适应", ((TextView) header.getChildAt(1)).getText().toString());
+        assertEquals(LinearLayout.GONE, options.getVisibility());
+        assertTrue(header.performClick());
+        assertTrue(options.getChildAt(3).isSelected());
+        assertFalse(options.getChildAt(0).isSelected());
     }
 }

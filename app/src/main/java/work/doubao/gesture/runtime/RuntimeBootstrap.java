@@ -41,9 +41,13 @@ import java.util.zip.CRC32;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 
-/** Target-process bootstrap and the small set of hooks needed on official 1.5.10. */
+/** Target-process bootstrap for official Doubao IME 1.5.11.12 and 1.5.13.12. */
 public final class RuntimeBootstrap {
     public static final String TARGET_PACKAGE = "com.bytedance.android.doubaoime";
+    /** Exact supported host builds: 1.5.11.12 and 1.5.13.12. */
+    public static final long VERSION_CODE_1_5_11_12 = 100511012L;
+    public static final long VERSION_CODE_1_5_13_12 = 100513012L;
+    private static final String RUNTIME_DEX = "swipe.dex";
     // Exported, main-process Activity.  SettingsActivityNext lives in :Setting,
     // where the full keyboard runtime must not be installed.  This tiny deep-link
     // trampoline runs in the main process; its finish() is deferred while we
@@ -64,10 +68,8 @@ public final class RuntimeBootstrap {
     private static Class<?> keyboardViewClass;
     private static Class<?> aboutFragmentClass;
 
-    private static Method mHandleSwipe;
     private static Method mExecuteSwipe;
     private static Method mCancelPendingCopyAll;
-    private static Method mMoveStep;
     private static Method mResetDrag, mDragTo;
     private static Method mHostKeyAt;
     private static boolean triedHostKeyAt;
@@ -103,6 +105,14 @@ public final class RuntimeBootstrap {
 
     public static synchronized void start(ClassLoader loader, Context context) {
         if (started || loader == null || context == null) return;
+        long hostVersionCode = hostVersionCode(context);
+        if (!isSupportedVersionCode(hostVersionCode)) {
+            Bridge.attachContext(context.getApplicationContext() != null
+                    ? context.getApplicationContext() : context);
+            Bridge.log("unsupported Doubao IME versionCode=" + hostVersionCode
+                    + " (supported: 100511012, 100513012); module hooks not installed");
+            return;
+        }
         targetLoader = loader;
         appContext = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         Bridge.attachContext(appContext);
@@ -145,9 +155,6 @@ public final class RuntimeBootstrap {
             }
             try { installSettingsHooks(); } catch (Throwable e) { Bridge.logError("install settings hooks", e); }
             try { installAboutEntry(); } catch (Throwable e) { Bridge.logError("install about entry", e); }
-            if (mExecuteSwipe == null) {
-                try { installOpenSettingsRedirect(); } catch (Throwable e) { Bridge.logError("install settings redirect", e); }
-            }
             // The original donor installed ~100 reflective hooks.  The hot
             // label/symbol paths are now implemented directly above, so no
             // donor hook graph is registered in the keyboard process.
@@ -160,6 +167,21 @@ public final class RuntimeBootstrap {
             }
         } catch (Throwable error) {
             Bridge.logError("runtime bootstrap failed", error);
+        }
+    }
+
+    public static boolean isSupportedVersionCode(long versionCode) {
+        return versionCode == VERSION_CODE_1_5_11_12 || versionCode == VERSION_CODE_1_5_13_12;
+    }
+
+    private static long hostVersionCode(Context context) {
+        try {
+            android.content.pm.PackageInfo info = context.getPackageManager()
+                    .getPackageInfo(TARGET_PACKAGE, 0);
+            return Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+        } catch (Throwable error) {
+            Bridge.logError("read host versionCode", error);
+            return -1L;
         }
     }
 
@@ -207,19 +229,8 @@ public final class RuntimeBootstrap {
         return new dalvik.system.DexClassLoader(dex.getAbsolutePath(), opt.getAbsolutePath(), null, parent);
     }
 
-    /** 1.5.10 uses the old obfuscated runtime; 1.5.11+ uses the Java-built swipe.dex. */
-    private static String runtimeAssetName(Context context) {
-        try {
-            int versionCode = context.getPackageManager()
-                    .getPackageInfo(TARGET_PACKAGE, 0).versionCode;
-            if (versionCode < 100511012) return "swipe_1_5_10.dex";
-        } catch (Throwable ignored) {
-        }
-        return "swipe.dex";
-    }
-
     private static File extractRuntimeDex(Context context) throws Exception {
-        String runtimeAsset = runtimeAssetName(context);
+        String runtimeAsset = RUNTIME_DEX;
         InputStream in = RuntimeBootstrap.class.getClassLoader().getResourceAsStream(runtimeAsset);
         if (in == null) {
             throw new IllegalStateException("bundled " + runtimeAsset + " resource missing");
@@ -268,13 +279,7 @@ public final class RuntimeBootstrap {
         swipeManagerClass = Class.forName("swipe.SwipeManager", true, swipeLoader);
         keyboardViewClass = Class.forName("com.bytedance.android.input.keyboard.KeyboardView",
                 true, targetLoader);
-        // Java runtime handles confirmed swipes only. Legacy dex still expects DOWN/MOVE/UP.
-        try {
-            mExecuteSwipe = swipeManagerClass.getMethod("executeConfirmedSwipe", int.class);
-        } catch (NoSuchMethodException legacy) {
-            mHandleSwipe = swipeManagerClass.getMethod("handleSwipe", int.class, int.class, int.class);
-            swipeManagerClass.getMethod("loadConfigToMemory").invoke(null);
-        }
+        mExecuteSwipe = swipeManagerClass.getMethod("executeConfirmedSwipe", int.class);
         try {
             themeManagerClass = Class.forName("swipe.ThemeManager", true, swipeLoader);
             Object rects = themeManagerClass.getField("sKeyRects").get(null);
@@ -560,7 +565,6 @@ public final class RuntimeBootstrap {
             Bridge.setCurrentKeycode(state.code);
             state.key = config.key(state.code);
             state.config = config;
-            if (mExecuteSwipe == null) invokeHandleSwipe(0, touchX, touchY);
             // "显示在输入框" keeps the active pinyin in the editor as composing text.
             // If the host receives ACTION_DOWN for a swipe-capable key while text is
             // selected, its own touch/input handling rewrites that composing text and
@@ -616,8 +620,6 @@ public final class RuntimeBootstrap {
                 state.direction = select
                         ? TouchState.DIRECTION_MOVE_SELECT : TouchState.DIRECTION_MOVE_CURSOR;
                 state.overlay = createMoveOverlay(view, select, state.startX, state.startY);
-                state.moveLastX = state.startX;
-                state.moveLastY = state.startY;
                 stepMoveOverlay(state, x, y);
                 Bridge.setCurrentKeycode(state.code);
                 if (state.held) {
@@ -632,7 +634,6 @@ public final class RuntimeBootstrap {
                 state.consumed = true;
                 state.direction = TouchState.DIRECTION_DOWN;
                 Bridge.setCurrentKeycode(state.code);
-                if (mExecuteSwipe == null) invokeHandleSwipe(2, touchX, touchY);
                 if (state.held) {
                     // The host never saw DOWN, so there is nothing to cancel there.
                     param.setResult(Boolean.TRUE);
@@ -676,12 +677,9 @@ public final class RuntimeBootstrap {
                 state.reset();
                 if (direction == TouchState.DIRECTION_DOWN) {
                     Bridge.setCurrentKeycode(code);
-                    if (mExecuteSwipe == null) invokeHandleSwipe(1, touchX, touchY);
-                    else {
-                        try { mExecuteSwipe.invoke(null, code); }
-                        catch (Throwable error) { Bridge.logError("execute swipe", unwrap(error)); }
-                        finally { Bridge.resetCurrentKeycode(); }
-                    }
+                    try { mExecuteSwipe.invoke(null, code); }
+                    catch (Throwable error) { Bridge.logError("execute swipe", unwrap(error)); }
+                    finally { Bridge.resetCurrentKeycode(); }
                 } else if (direction == TouchState.DIRECTION_UP_SYMBOL) {
                     // commitText(symbol, 1) natively replaces a selected range.
                     // Clearing native preedit while text is selected can collapse
@@ -847,21 +845,7 @@ public final class RuntimeBootstrap {
         try {
             float thresholdUd = state.vertical;
             float thresholdLr = state.horizontal;
-            if (mExecuteSwipe != null) {
-                mDragTo.invoke(state.overlay, x, y, thresholdUd, thresholdLr);
-                return;
-            }
-            // The bundled 1.5.10 overlay only accepts discrete directions.
-            float dx = x - state.moveLastX;
-            float dy = y - state.moveLastY;
-            boolean horizontal = Math.abs(dx) >= Math.abs(dy);
-            if (horizontal && Math.abs(dx) < thresholdLr) return;
-            if (!horizontal && Math.abs(dy) < thresholdUd) return;
-            int dir = horizontal ? (dx > 0 ? 3 : 2) : (dy > 0 ? 1 : 0);
-            if (mMoveStep == null) mMoveStep = state.overlay.getClass().getMethod("MoveSelectStep", int.class);
-            mMoveStep.invoke(state.overlay, dir);
-            state.moveLastX = x;
-            state.moveLastY = y;
+            mDragTo.invoke(state.overlay, x, y, thresholdUd, thresholdLr);
         } catch (Throwable error) {
             Bridge.logError("stepMoveOverlay", unwrap(error));
         }
@@ -1020,14 +1004,6 @@ public final class RuntimeBootstrap {
         }
     }
 
-    private static void invokeHandleSwipe(int action, int x, int y) {
-        try {
-            if (mHandleSwipe != null) mHandleSwipe.invoke(null, action, x, y);
-        } catch (Throwable error) {
-            Bridge.logError("SwipeManager.handleSwipe action=" + action, unwrap(error));
-        }
-    }
-
     private static final class TouchState {
         static final int DIRECTION_NONE = 0;
         static final int DIRECTION_DOWN = 1;
@@ -1036,8 +1012,6 @@ public final class RuntimeBootstrap {
         static final int DIRECTION_MOVE_SELECT = 5;
         float startX;
         float startY;
-        float moveLastX;
-        float moveLastY;
         Object overlay;
         int code;
         int kbdType;
@@ -1075,8 +1049,6 @@ public final class RuntimeBootstrap {
             thresholdsReady = false;
             startX = 0f;
             startY = 0f;
-            moveLastX = 0f;
-            moveLastY = 0f;
             code = 0;
             kbdType = -1;
             direction = DIRECTION_NONE;
@@ -1117,7 +1089,6 @@ public final class RuntimeBootstrap {
     private static Method mTextEditVisibility;
 
     private static void installPasteLifecycle() throws Exception {
-        if (mExecuteSwipe == null) return;
         Method clear = Class.forName("swipe.FunctionManager", true, swipeLoader).getMethod("clearPasteUndo");
         mCancelPendingCopyAll = Class.forName("swipe.FunctionManager", true, swipeLoader)
                 .getMethod("cancelPendingCopyAll");
@@ -1136,10 +1107,6 @@ public final class RuntimeBootstrap {
     }
 
     private static void installTextEditPanelHooks() throws Exception {
-        if (!"swipe.dex".equals(runtimeAssetName(appContext))) {
-            Bridge.log("text edit panel skipped on legacy runtime");
-            return;
-        }
         Class<?> textEditClass = Class.forName("swipe.TextEditPanel", true, swipeLoader);
         mTextEditIdleRefreshed = textEditClass.getMethod("onIdleToolbarRefreshed", Object.class);
         mTextEditCloseNow = textEditClass.getMethod("closeNow");
@@ -1808,7 +1775,7 @@ public final class RuntimeBootstrap {
     // ---------------------------------------------------------------------
     // Landscape 9-key numeric keyboard: full-width number area, no split
     // symbol panel, and no native SymbolLayout split. Integrated from the
-    // previous "豆包横屏9键数字模块" and retargeted to official 1.5.10.
+    // previous "豆包横屏9键数字模块" and adapted to official 1.5.11 / 1.5.13.
     // ---------------------------------------------------------------------
     private static void ensureLandscapeDefaults(Context context) {
         try {
@@ -1868,8 +1835,7 @@ public final class RuntimeBootstrap {
     private static void installLandscapeNumericJavaHook() throws Exception {
         final Class<?> rootClass = Class.forName(
                 "com.bytedance.android.input.keyboard.areacontrol.InputViewRoot", true, targetLoader);
-        // Official 1.5.10 renamed the donor's S()/z() pair to e0()/G().
-        // 1.5.13 renamed them again to i0()/J().
+        // Official 1.5.11 uses e0()/G(); 1.5.13 renamed them to i0()/J().
         Method pred = HostAnchors.declaredMethodAny(rootClass, new Class<?>[0], "i0", "e0");
         Method bName = HostAnchors.declaredMethodAny(rootClass, new Class<?>[0], "J", "G");
         if (pred == null || bName == null) throw new NoSuchMethodException("InputViewRoot predicate/boardName");
@@ -1892,7 +1858,7 @@ public final class RuntimeBootstrap {
                 }
             }
         });
-        Bridge.log("landscape numeric Java hook installed (e0/G)");
+        Bridge.log("landscape numeric Java hook installed");
     }
 
     private static void loadLandscapeNative(Context context) {
@@ -2149,18 +2115,6 @@ public final class RuntimeBootstrap {
         } catch (Throwable error) {
             Bridge.logError("launch settings activity", error);
         }
-    }
-
-    private static void installOpenSettingsRedirect() throws Exception {
-        Method open = Class.forName("swipe.FunctionManager", true, swipeLoader)
-                .getDeclaredMethod("OpenSwipeSettings");
-        XposedBridge.hookMethod(open, new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                launchSettings(appContext);
-                param.setResult(null);
-            }
-        });
     }
 
     private static void installAboutEntry() throws Exception {

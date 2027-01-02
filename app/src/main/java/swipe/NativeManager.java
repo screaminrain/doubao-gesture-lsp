@@ -10,7 +10,7 @@ import work.doubao.gesture.runtime.Bridge;
 /**
  * Pure-Java replacement for the donor package's native bridge.  The original
  * NativeManager loaded donor libdbi.so and called 19 custom JNI functions.
- * Official 1.5.10 has no such library, so this class preserves the ABI used by
+ * Loaded by Java swipe.dex via the module class loader; keeps the class ABI of
  * the recovered Java runtime and keeps the small amount of state it needs.
  */
 @SuppressWarnings({"unchecked", "rawtypes"})
@@ -30,7 +30,7 @@ public final class NativeManager {
         Bridge.setSwipeInProgress(inProgress);
     }
 
-    // Retained as a no-op for binary compatibility with legacy swipe_1_5_10.dex.
+    // Retained as a no-op for binary compatibility with swipe.dex callers.
     // English single-letter mode has been removed from the module.
     public static void setEnglishSingleCharMode(boolean enabled) {
     }
@@ -53,7 +53,7 @@ public final class NativeManager {
     }
 
     // ---------------------------------------------------------------------
-    // Clipboard compatibility. Official 1.5.10 owns the real clipboard engine;
+    // Clipboard compatibility. The official IME owns the real clipboard engine;
     // the donor's private native extensions are intentionally not fabricated.
     // ---------------------------------------------------------------------
     public static void beginClipImport() {

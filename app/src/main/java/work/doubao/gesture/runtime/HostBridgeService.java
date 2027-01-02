@@ -19,6 +19,7 @@ public final class HostBridgeService extends Service {
     static final int TRANSACTION_REQUEST_APP_LIST = IBinder.FIRST_CALL_TRANSACTION + 1;
     static final int TRANSACTION_APP_LIST_PATH = IBinder.FIRST_CALL_TRANSACTION + 2;
     static final int TRANSACTION_REQUEST_ICONS = IBinder.FIRST_CALL_TRANSACTION + 3;
+    static final int TRANSACTION_EXIT_MODULE = IBinder.FIRST_CALL_TRANSACTION + 4;
 
     static final int RESULT_FAILED = 0;
     static final int RESULT_OK = 1;
@@ -27,10 +28,21 @@ public final class HostBridgeService extends Service {
     static final int APP_LIST_PUSH = 1;
     static final int APP_LIST_WRITE_FILE = 1 << 1;
 
+    private volatile boolean exitWhenUnbound;
+
     private final Binder bridge = new Binder() {
         @Override
         protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                 throws RemoteException {
+            if (code == TRANSACTION_EXIT_MODULE) {
+                data.enforceInterface(DESCRIPTOR);
+                // Fixed operation, no PID or package name can be supplied by a client.
+                boolean allowed = TARGET_PACKAGE.equals(resolveTrustedCaller(Binder.getCallingUid()));
+                if (allowed) exitWhenUnbound = true;
+                reply.writeNoException();
+                reply.writeInt(allowed ? RESULT_OK : RESULT_FAILED);
+                return true;
+            }
             if (code == TRANSACTION_LAUNCH) {
                 data.enforceInterface(DESCRIPTOR);
                 String pkg = data.readString();
@@ -102,6 +114,20 @@ public final class HostBridgeService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return bridge;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        // Bind-only bridge: never let Android restart the module service after we exit.
+        return START_NOT_STICKY;
+    }
+
+    @Override public boolean onUnbind(Intent intent) {
+        if (exitWhenUnbound) {
+            exitWhenUnbound = false;
+            SettingsExit.closeModule(this);
+        }
+        return false;
     }
 
     private String resolveTrustedCaller(int uid) {
